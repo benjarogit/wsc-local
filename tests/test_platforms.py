@@ -70,6 +70,39 @@ class PlatformTests(unittest.TestCase):
 
 
 class ProjectPortabilityTests(unittest.TestCase):
+    def test_php_profile_accepts_patch_releases_at_its_upper_bound(self):
+        for suite, version, expected in (
+            ('6.3', '8.5', True),
+            ('6.3', '8.5.13', True),
+            ('6.3', '8.6', True),
+            ('6.3', '8.6.1', True),
+            ('6.3', '8.4.22', False),
+            ('6.3', '8.4.23', True),
+            ('6.3', '8.7', False),
+            ('6.3', '8.6.0RC1', False),
+            ('6.2', '8.4.27', True),
+            ('6.2', '8.5', False),
+            ('5.5', '8.1.34', True),
+            ('5.5', '7.4.21', True),
+            ('5.5', '7.4.20', False),
+        ):
+            with self.subTest(suite=suite, version=version):
+                self.assertEqual(expected, cli.php_version_supported(version, cli.profile_for(suite)))
+        self.assertFalse(cli.php_version_supported('7.4.21', cli.profile_for('5.5'), container=True))
+
+    def test_php_86_can_be_selected_only_for_development_profile(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            with patch.object(cli, 'PROJECTS', root / 'projects'), patch.object(cli, 'SECRETS', root / 'secrets'), patch.object(cli, 'DATA', root), patch.object(cli, 'port_taken', return_value=False):
+                cli.create_project(cli.parser().parse_args(['create', 'php86', '--suite', '6.3', '--php', '8.6', '--experimental']))
+                config, project, _ = cli.read_project('php86')
+                self.assertEqual('8.6', config['php_version'])
+                self.assertIn('PHP_VERSION: 8.6', cli.compose_text(project, config))
+                with self.assertRaises(ValueError):
+                    cli.create_project(cli.parser().parse_args(['create', 'stable', '--suite', '6.2', '--php', '8.6']))
+                with self.assertRaises(ValueError):
+                    cli.create_project(cli.parser().parse_args(['create', 'needs-ack', '--suite', '6.3', '--php', '8.6']))
+
     def test_project_stop_and_remove_include_optional_services(self):
         with tempfile.TemporaryDirectory() as temp:
             root=Path(temp)
