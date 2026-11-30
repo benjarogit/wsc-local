@@ -372,8 +372,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, {**system_report(), "installation": installation_plan()})
             return
         if path == "/api/catalog":
-            php = {"5.5": ["8.1"], "6.0": ["8.3", "8.2"], "6.1": ["8.3", "8.2"], "6.2": ["8.4", "8.3", "8.2"], "6.3": ["8.5"]}
-            self._json(200, {"profiles": [{**profile, "php_choices": php[profile["suite"]], "download_available": profile["suite"] in {"6.2", "6.3"}} for profile in PROFILES]})
+            self._json(200, {"profiles": [{**profile, "download_available": profile["suite"] in {"6.2", "6.3"}} for profile in PROFILES]})
             return
         profile_match = re.fullmatch(r"/api/instances/([a-z0-9][a-z0-9-]{0,39})/profile", path)
         if profile_match:
@@ -684,8 +683,8 @@ class Handler(BaseHTTPRequestHandler):
                     webserver = body.get("webserver", "nginx-php-fpm")
                     database = body.get("database", "mariadb")
                     php = body.get("php", "")
-                    choices = {"5.5": {"8.1"}, "6.0": {"8.2", "8.3"}, "6.1": {"8.2", "8.3"}, "6.2": {"8.2", "8.3", "8.4"}, "6.3": {"8.5"}}
-                    if database not in {"mariadb", "mysql8"} or (php and php not in choices.get(suite, set())):
+                    choices = next((profile["php_choices"] for profile in PROFILES if profile["suite"] == suite), ())
+                    if database not in {"mariadb", "mysql8"} or (php and php not in choices):
                         self._json(400, {"error": "PHP- oder Datenbankauswahl passt nicht zum WoltLab-Profil."})
                         return
                     if not isinstance(project, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,39}", project):

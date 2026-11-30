@@ -4,6 +4,7 @@
   "profiles": [
     {
       "suite": "5.5",
+      "php_choices": ["8.1"],
       "php_min": "7.4.21",
       "php_max": "8.1",
       "legacy": true,
@@ -11,6 +12,7 @@
     },
     {
       "suite": "6.0",
+      "php_choices": ["8.3", "8.2"],
       "php_min": "8.1.2",
       "php_max": "8.3",
       "legacy": true,
@@ -18,6 +20,7 @@
     },
     {
       "suite": "6.1",
+      "php_choices": ["8.3", "8.2"],
       "php_min": "8.1.2",
       "php_max": "8.3",
       "legacy": false,
@@ -25,6 +28,7 @@
     },
     {
       "suite": "6.2",
+      "php_choices": ["8.4", "8.3", "8.2"],
       "php_min": "8.1.2",
       "php_max": "8.4",
       "legacy": false,
@@ -33,8 +37,9 @@
     },
     {
       "suite": "6.3",
+      "php_choices": ["8.5", "8.6"],
       "php_min": "8.4.23",
-      "php_max": "8.5",
+      "php_max": "8.6",
       "legacy": false,
       "channel": "development",
       "unofficial": true,

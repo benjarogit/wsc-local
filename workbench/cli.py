@@ -94,6 +94,17 @@ def profile_for(suite: str) -> dict[str, Any]:
     raise ValueError("Unterstützte Profile sind WSC 5.5 bis 6.2 sowie das experimentelle Entwicklungsprofil 6.3.")
 
 
+def php_version_supported(php: str, profile: dict[str, Any], *, container: bool = False) -> bool:
+    if not isinstance(php, str) or not re.fullmatch(r"[0-9]{1,2}\.[0-9]{1,2}(?:\.[0-9]{1,3})?", php):
+        return False
+    version = tuple(map(int, php.split(".")))
+    minimum = tuple(map(int, profile["php_min"].split(".")))
+    maximum = tuple(map(int, profile["php_max"].split(".")))
+    if container:
+        minimum = max(minimum, (8, 1))
+    return version >= minimum and version[:2] <= maximum
+
+
 BUFFER_POOL_SIZES = (128, 256, 512)
 
 
@@ -283,14 +294,8 @@ def _create_project(args: argparse.Namespace) -> str:
     profile = profile_for(args.suite)
     if profile.get("channel") == "development" and not getattr(args, "experimental_ack", False):
         raise ValueError("WSC 6.3 ist ein inoffizieller Alpha-Entwicklungsbuild. Nutzung mit --experimental ausdrücklich bestätigen.")
-    php = args.php or ("8.1" if profile["suite"] == "5.5" else "8.5" if profile["suite"] == "6.3" else "8.4" if profile["suite"] == "6.2" else "8.3")
-    prefix = ".".join(php.split(".")[:2])
-    if prefix not in {"8.1", "8.2", "8.3", "8.4", "8.5"}:
-        raise ValueError("Der PHP-Container unterstützt derzeit die Profile 8.1 bis 8.5. Für Legacy-WSC 5.5 wird PHP 8.1 verwendet.")
-    php_tuple = tuple(int(part) for part in php.split("."))
-    minimum_tuple = tuple(int(part) for part in profile["php_min"].split("."))
-    maximum_tuple = tuple(int(part) for part in profile["php_max"].split("."))
-    if php_tuple < minimum_tuple or php_tuple > maximum_tuple:
+    php = args.php or profile["php_choices"][0]
+    if not php_version_supported(php, profile, container=True):
         raise ValueError(f"PHP {php} liegt außerhalb des WoltLab-Profils {profile['php_min']} bis {profile['php_max']}. Quelle: {PROFILES and 'https://manual.woltlab.com/de/php-compatibility/'}")
     if profile["legacy"] and not args.legacy_ack:
         raise ValueError(f"WSC {profile['suite']} ist Legacy. Mit --legacy bestätigen; für neue Projekte wird ein aktuelles Profil empfohlen.")
@@ -1565,10 +1570,7 @@ def doctor(name: str) -> str:
         if php.returncode == 0:
             try:
                 info = json.loads(php.stdout)
-                actual = tuple(int(x) for x in info["version"].split(".")[:3])
-                minimum = tuple(int(x) for x in profile["php_min"].split("."))
-                maximum = tuple(int(x) for x in profile["php_max"].split(".") + ["999"] if x.isdigit())
-                if actual < minimum or actual > maximum:
+                if not php_version_supported(info["version"], profile):
                     issues.append(f"PHP {info['version']} liegt außerhalb des WSC-{cfg['suite_version']}-Profils.")
                 if info.get("bits") != 64:
                     issues.append("WoltLab benötigt eine 64-Bit-PHP-Laufzeit.")
