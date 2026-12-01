@@ -262,7 +262,8 @@
     const setup = project.status_error ? project.status_error : busy ? project.installation?.stage || t('Umgebung wird vorbereitet …') : canInstall ? t('Nächster Schritt: Adminzugang prüfen und WoltLab automatisch einrichten.') : needsArchive ? t('Für dieses Projekt fehlt noch ein passendes WoltLab-Installationsarchiv.') : phase === 'failed' ? t('Die Einrichtung wurde unterbrochen. Unter „Werkzeuge“ findest du Diagnose und Protokoll.') : '';
     const badge = phase === 'failed' || project.status_error ? 'failed' : ready && project.running ? 'ready' : busy ? 'running' : '';
     const mailRunning = (project.services || []).some(s => s.name === 'mail' && s.state === 'running');
-    const services = [ ['web', project.webserver === 'apache' ? 'Apache + PHP' : 'Nginx'], ...(project.webserver === 'apache' ? [] : [['php','PHP-FPM']]), ['database',project.database === 'mysql8' ? 'MySQL 8' : 'MariaDB'], ['mail',t('Mail-Test (Mailpit)')] ];
+    const databaseLabel = ({mysql8: 'MySQL 8.0', mysql84: 'MySQL 8.4'})[project.database] || 'MariaDB 10.11';
+    const services = [ ['web', project.webserver === 'apache' ? 'Apache + PHP' : 'Nginx'], ...(project.webserver === 'apache' ? [] : [['php','PHP-FPM']]), ['database',databaseLabel], ['mail',t('Mail-Test (Mailpit)')] ];
     const serviceRows = services.map(([key,label]) => {
       const status = (project.services || []).find(s=>s.name===key);
       const running = status?.state === 'running';
@@ -294,7 +295,7 @@
       <section class="tab-panel" role="tabpanel" id="panel-${name}-overview" aria-labelledby="tab-${name}-overview" data-panel="overview">
         ${project.status_error?H`<p class="result error">${esc(project.status_error)}</p>`:''}
         ${needsArchive?H`<form class="archive-upload" data-archive-for="${name}"><label>WoltLab-Installations-ZIP<input type="file" accept=".zip,application/zip" required></label><p class="hint">Maximal 256 MiB, mit install.php.</p><button class="button primary" type="submit">Archiv einspielen</button></form>`:''}
-        <dl class="meta"><dt>Projektadresse</dt><dd>${esc(project.url)}</dd><dt>Suite-Profil</dt><dd>WoltLab ${esc(project.suite)}${project.experimental?t(' · inoffizieller Entwicklungsbuild'):''}</dd><dt>Webserver</dt><dd>${project.webserver==='apache'?t('Apache mit PHP'):t('Nginx mit PHP-FPM')}</dd><dt>Datenbank</dt><dd>${project.database==='mysql8'?'MySQL 8':'MariaDB 10.11'}</dd><dt>HTTPS</dt><dd>${project.tls_enabled?t('Lokales Zertifikat eingerichtet'):t('Wird bei Bedarf automatisch eingerichtet')}</dd></dl>
+        <dl class="meta"><dt>Projektadresse</dt><dd>${esc(project.url)}</dd><dt>Suite-Profil</dt><dd>WoltLab ${esc(project.suite)}${project.experimental?t(' · inoffizieller Entwicklungsbuild'):''}</dd><dt>Webserver</dt><dd>${project.webserver==='apache'?t('Apache mit PHP'):t('Nginx mit PHP-FPM')}</dd><dt>Datenbank</dt><dd>${databaseLabel}</dd><dt>HTTPS</dt><dd>${project.tls_enabled?t('Lokales Zertifikat eingerichtet'):t('Wird bei Bedarf automatisch eingerichtet')}</dd></dl>
         ${poolSetting}
         <a class="button" href="/api/instances/${name}/profile" download="${name}.wsc-local.json">${icon('upload')}Projektprofil herunterladen</a>${infoButton('profile',t('Teilbares Projektprofil erklären'))}<p class="hint">Teilbar ohne Login-Daten. Neue Projekte erhalten eigene Passwörter und freie Ports.</p>
       </section>
@@ -682,6 +683,10 @@
       ? t('Inoffizielle frühe Alpha: braucht PHP 8.4.23+ und HTTPS; nicht für produktive Daten.')
       : ['5.5', '6.0'].includes(suiteSelect.value) ? t('Legacy-Profil: eigenes ZIP erforderlich, kein regulärer Support.') : suiteSelect.value === '6.1' ? t('Eigenes Installations-ZIP erforderlich. Die passende PHP-Version wird automatisch gewählt.') : t('Passende PHP-Version, Datenbank und lokales HTTPS werden automatisch eingerichtet.');
     updateSource();
+    const database = document.getElementById('database');
+    const mysql80 = database.querySelector('[value=mysql8]');
+    mysql80.disabled = suiteSelect.value === '6.3';
+    if (mysql80.disabled && database.value === 'mysql8') database.value = 'mysql84';
     const choices=catalog[suiteSelect.value]?.php_choices || ({'5.5':['8.1'],'6.0':['8.3','8.2'],'6.1':['8.3','8.2'],'6.2':['8.4','8.3','8.2'],'6.3':['8.5']})[suiteSelect.value];
     document.getElementById('php-version').innerHTML=choices.map((php,index)=>H`<option value="${php}">PHP ${php}${index===0?' · empfohlen':''}</option>`).join('');
     const needsConsent=['5.5','6.0','6.3'].includes(suiteSelect.value);

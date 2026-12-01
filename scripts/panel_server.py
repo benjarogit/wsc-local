@@ -685,7 +685,9 @@ class Handler(BaseHTTPRequestHandler):
                     database = body.get("database", "mariadb")
                     php = body.get("php", "")
                     choices = {"5.5": {"8.1"}, "6.0": {"8.2", "8.3"}, "6.1": {"8.2", "8.3"}, "6.2": {"8.2", "8.3", "8.4"}, "6.3": {"8.5"}}
-                    if database not in {"mariadb", "mysql8"} or (php and php not in choices.get(suite, set())):
+                    if (database not in {"mariadb", "mysql8", "mysql84"}
+                            or (suite == "6.3" and database == "mysql8")
+                            or (php and php not in choices.get(suite, set()))):
                         self._json(400, {"error": "PHP- oder Datenbankauswahl passt nicht zum WoltLab-Profil."})
                         return
                     if not isinstance(project, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,39}", project):

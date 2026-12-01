@@ -97,6 +97,16 @@ def profile_for(suite: str) -> dict[str, Any]:
 BUFFER_POOL_SIZES = (128, 256, 512)
 
 
+DATABASE_IMAGES = {"mariadb": "mariadb:10.11", "mysql8": "mysql:8.0", "mysql84": "mysql:8.4"}
+DATABASE_LABELS = {"mariadb": "MariaDB 10.11", "mysql8": "MySQL 8.0", "mysql84": "MySQL 8.4"}
+
+
+def database_from_compose(compose: str) -> str:
+    if re.search(r"""image:\s*["']?(?:docker\.io/)?(?:library/)?mysql:8\.4(?=[.@"'\s]|$)""", compose):
+        return "mysql84"
+    return "mysql8" if re.search(r"""image:\s*["']?(?:docker\.io/)?(?:library/)?mysql(?=[:@"'\s]|$)""", compose) else "mariadb"
+
+
 def buffer_pool_mib(cfg: dict[str, Any]) -> int:
     """Return the configured InnoDB buffer pool. Missing means the image default."""
     raw = cfg.get("buffer_pool_mib", 128)
@@ -113,8 +123,9 @@ def compose_text(root: Path, cfg: dict[str, Any]) -> str:
     # All bind paths are absolute to keep Compose independent of the caller's working directory.
     site = root / "site"
     db = root / "data/database"
-    mysql = cfg.get("database", "mariadb") == "mysql8"
-    db_image = "mysql:8.0" if mysql else "mariadb:10.11"
+    database = cfg.get("database", "mariadb")
+    db_image = DATABASE_IMAGES[database]
+    mysql = database != "mariadb"
     pool = buffer_pool_mib(cfg)
     db_command = f'    command: ["--innodb-buffer-pool-size={pool}M"]\n' if pool != 128 else ""
     db_health = 'test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p$$MYSQL_ROOT_PASSWORD --silent"]' if mysql else 'test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]'
@@ -295,8 +306,10 @@ def _create_project(args: argparse.Namespace) -> str:
     if profile["legacy"] and not args.legacy_ack:
         raise ValueError(f"WSC {profile['suite']} ist Legacy. Mit --legacy bestätigen; für neue Projekte wird ein aktuelles Profil empfohlen.")
     database_profile = getattr(args, "database", None) or "mariadb"
-    if database_profile not in {"mariadb", "mysql8"}:
-        raise ValueError("Datenbankprofil muss mariadb oder mysql8 sein.")
+    if database_profile not in DATABASE_IMAGES:
+        raise ValueError("Datenbankprofil muss mariadb, mysql8 oder mysql84 sein.")
+    if profile["suite"] == "6.3" and database_profile == "mysql8":
+        raise ValueError("WSC 6.3 benötigt MySQL 8.4 oder MariaDB. Verwende --database mysql84 oder mariadb.")
     webserver_profile = getattr(args, "webserver", None) or "nginx-php-fpm"
     if webserver_profile not in {"nginx-php-fpm", "apache"}:
         raise ValueError("Webserverprofil muss nginx-php-fpm oder apache sein.")
@@ -373,7 +386,7 @@ def _create_project(args: argparse.Namespace) -> str:
         secret.unlink(missing_ok=True)
         raise
     write_browser_preflight(root, cfg)
-    database_label = "MySQL 8" if database_profile == "mysql8" else "MariaDB 10.11"
+    database_label = DATABASE_LABELS[database_profile]
     webserver_label = "Apache · PHP" if webserver_profile == "apache" else "Nginx/PHP-FPM"
     profile_label = " · LEGACY (EOL)" if profile["legacy"] else " · ALPHA (inoffiziell)" if profile.get("unofficial") else ""
     next_step = f"\nLokales HTTPS wird bei der automatischen Einrichtung aktiviert: wsc install {args.name}" if standard_https or profile.get("requires_https") else ""
@@ -1505,7 +1518,7 @@ def remove_project(name: str, confirmed: bool = False) -> str:
         # Database containers commonly create bind-mounted files as UID 999.
         # Use the already-downloaded database image as a temporary root helper
         # so uninstall works without asking the user to repair permissions.
-        helper_image = "mysql:8.0" if cfg.get("database") == "mysql8" else "mariadb:10.11"
+        helper_image = DATABASE_IMAGES[cfg.get("database", "mariadb")]
         helper = subprocess.run(
             ["docker", "run", "--rm", "--user", "0:0", "--volume", f"{root}:/cleanup", helper_image, "sh", "-c", "chmod -R a+rwX /cleanup"],
             capture_output=True, text=True, timeout=120, check=False,
@@ -1915,9 +1928,7 @@ def snapshot(name: str, export: bool = False) -> Path:
         up = compose(name, "up", "-d", "--wait", "database")
         if up.returncode:
             raise RuntimeError(up.stderr.strip() or "Datenbank konnte nicht gestartet werden.")
-        db_prefix = "mysql" if cfg.get("database") == "mysql8" else "mariadb"
-        root_var = "MYSQL_ROOT_PASSWORD" if db_prefix == "mysql" else "MARIADB_ROOT_PASSWORD"
-        database_var = "MYSQL_DATABASE" if db_prefix == "mysql" else "MARIADB_DATABASE"
+        db_prefix, root_var, database_var = _database_client(cfg)
         dump_binary = "mysqldump" if db_prefix == "mysql" else "mariadb-dump"
         dump = compose(name, "exec", "-T", "database", "sh", "-lc", f'{dump_binary} -uroot -p"${root_var}" --default-character-set=utf8mb4 --hex-blob --single-transaction --routines --triggers "${database_var}"')
         if dump.returncode or not dump.stdout.strip():
@@ -2080,9 +2091,7 @@ def restore(name: str, archive: Path, yes: bool = False) -> str:
         shutil.copytree(site, replacement)
         config_updated = align_database_config(replacement, secret)
         action(name, "start database", "up", "-d", "--wait", "database")
-        db_client = "mysql" if cfg.get("database") == "mysql8" else "mariadb"
-        root_var = "MYSQL_ROOT_PASSWORD" if db_client == "mysql" else "MARIADB_ROOT_PASSWORD"
-        database_var = "MYSQL_DATABASE" if db_client == "mysql" else "MARIADB_DATABASE"
+        db_client, root_var, database_var = _database_client(cfg)
         drop_command = f'{db_client} -uroot -p"${root_var}" -e "DROP DATABASE IF EXISTS woltlab; CREATE DATABASE woltlab;"'
         proc = compose(name, "exec", "-T", "database", "sh", "-lc", drop_command, timeout=900)
         if proc.returncode:
@@ -2135,7 +2144,7 @@ def import_legacy(source: Path, name: str) -> str:
         suite = "6.2"
     old_compose = (source / "docker-compose.yml").read_text(encoding="utf-8", errors="ignore") if (source / "docker-compose.yml").is_file() else ""
     old_dockerfile = (source / "Dockerfile").read_text(encoding="utf-8", errors="ignore") if (source / "Dockerfile").is_file() else ""
-    database = "mysql8" if re.search(r"image:\s*mysql(?::|\s)", old_compose) else "mariadb"
+    database = database_from_compose(old_compose)
     webserver = "apache" if "apache" in old_dockerfile.lower() else "nginx-php-fpm"
     args = argparse.Namespace(name=name, suite=suite, php=None, legacy_ack=True, experimental_ack=True, port=None, zip=None, download_core=False, version="6.2.8", sha256=None, database=database, webserver=webserver)
     msg = create_project(args)
@@ -2194,7 +2203,7 @@ def import_legacy_snapshot(source: Path, name: str) -> str:
             raise ValueError(f"WSC-Profil '{suite}' wird nicht unterstützt.")
         legacy_compose = (legacy_root / "docker-compose.yml").read_text(encoding="utf-8", errors="ignore") if (legacy_root / "docker-compose.yml").is_file() else ""
         legacy_dockerfile = (legacy_root / "Dockerfile").read_text(encoding="utf-8", errors="ignore") if (legacy_root / "Dockerfile").is_file() else ""
-        database = "mysql8" if re.search(r"image:\s*mysql(?::|\s)", legacy_compose) else "mariadb"
+        database = database_from_compose(legacy_compose)
         webserver = "apache" if "apache" in legacy_dockerfile.lower() else "nginx-php-fpm"
         create_args = argparse.Namespace(name=name, suite=suite, php=None, legacy_ack=True, experimental_ack=True, port=None, zip=None, download_core=False, version="6.2.8", sha256=None, database=database, webserver=webserver)
         create_project(create_args)
@@ -2230,7 +2239,7 @@ def import_legacy_snapshot(source: Path, name: str) -> str:
 
 
 def _database_client(cfg: dict[str, Any]) -> tuple[str, str, str]:
-    mysql = cfg.get("database") == "mysql8"
+    mysql = cfg.get("database", "mariadb") in {"mysql8", "mysql84"}
     client = "mysql" if mysql else "mariadb"
     root_var = "MYSQL_ROOT_PASSWORD" if mysql else "MARIADB_ROOT_PASSWORD"
     database_var = "MYSQL_DATABASE" if mysql else "MARIADB_DATABASE"
@@ -2399,7 +2408,7 @@ def parser() -> argparse.ArgumentParser:
     update.add_argument("--yes", action="store_true", help="Angezeigtes Update ohne Rückfrage installieren")
     update.add_argument("--json", action="store_true", help="Update-Plan als JSON ausgeben")
     c = sub.add_parser("create", help="Neues WoltLab-Projekt anlegen")
-    c.add_argument("name"); c.add_argument("--suite", default="6.2"); c.add_argument("--php"); c.add_argument("--database", choices=("mariadb", "mysql8"), default=None); c.add_argument("--webserver", choices=("nginx-php-fpm", "apache"), default=None); c.add_argument("--buffer-pool", dest="buffer_pool", type=int, choices=BUFFER_POOL_SIZES, default=128); c.add_argument("--profile"); c.add_argument("--port", type=int); c.add_argument("--zip"); c.add_argument("--download-core", action="store_true"); c.add_argument("--version"); c.add_argument("--sha256"); c.add_argument("--legacy", dest="legacy_ack", action="store_true"); c.add_argument("--experimental", dest="experimental_ack", action="store_true", help="inoffizielles Entwicklungsprofil ausdrücklich bestätigen")
+    c.add_argument("name"); c.add_argument("--suite", default="6.2"); c.add_argument("--php"); c.add_argument("--database", choices=tuple(DATABASE_IMAGES), default=None); c.add_argument("--webserver", choices=("nginx-php-fpm", "apache"), default=None); c.add_argument("--buffer-pool", dest="buffer_pool", type=int, choices=BUFFER_POOL_SIZES, default=128); c.add_argument("--profile"); c.add_argument("--port", type=int); c.add_argument("--zip"); c.add_argument("--download-core", action="store_true"); c.add_argument("--version"); c.add_argument("--sha256"); c.add_argument("--legacy", dest="legacy_ack", action="store_true"); c.add_argument("--experimental", dest="experimental_ack", action="store_true", help="inoffizielles Entwicklungsprofil ausdrücklich bestätigen")
     c.add_argument("--standard-https", action="store_true", help="HTTPS auf dem lokalen Standardport 443 ohne Portzusatz in der Adresse")
     x = sub.add_parser("install", help="WoltLab automatisch einrichten"); x.add_argument("name"); x.add_argument("--language", choices=("de", "en"), help="Installationssprache; Standard: Systemsprache bzw. gespeicherte Auswahl")
     l = sub.add_parser("list", help="Projekte anzeigen")
