@@ -85,13 +85,50 @@ class SnapshotReflinksTests(unittest.TestCase):
         self.snapshot_context()
         for filename in ("wsc-local-acp-test.php", "wsc-recovery-auth.php", "wsc-local-check.html"):
             (self.site / filename).write_text("exclude me", encoding="utf-8")
-        snapshot = cli.snapshot("test")
+        # A sparse test file makes the rounded estimate observable without writing MiB of fixtures.
+        with self.source.open("r+b") as fixture:
+            fixture.truncate(1024**2 - len("sample dump"))
+        with (
+            patch("sys.stderr") as output,
+            patch.object(cli.shutil, "disk_usage", return_value=SimpleNamespace(free=2 * 1024**2)),
+            patch.object(cli.shutil, "copytree", wraps=cli.shutil.copytree) as copy,
+        ):
+            operations = Mock()
+            operations.attach_mock(output, "output")
+            operations.attach_mock(copy, "copy")
+            snapshot = cli.snapshot("test")
+        self.assertIn("1.0 MiB", output.write.call_args_list[0].args[0])
+        self.assertIn("2.0 MiB", output.write.call_args_list[0].args[0])
+        self.assertEqual(operations.mock_calls[0][0], "output.write")
         self.assertEqual([path.name for path in (snapshot / "site").iterdir()], ["global.php"])
         manifest = json.loads((snapshot / "manifest.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["files_sha256"], cli.tree_hash(snapshot / "site"))
         self.assertEqual(manifest["database_sha256"], cli.file_hash(snapshot / "database.sql"))
         self.source.write_bytes(b"changed")
+        with (snapshot / "site/global.php").open("rb") as saved:
+            self.assertEqual(saved.read(7), b"fixture")
+
+    def test_site_estimate_uses_copy_exclusions_at_each_depth(self):
+        nested = self.site / "nested"
+        nested.mkdir()
+        (nested / "data.bin").write_bytes(b"include")
+        (nested / "wsc-local-acp-fixture.php").write_bytes(b"ignore")
+        ignored_directory = self.site / "wsc-local-acp-directory.php"
+        ignored_directory.mkdir()
+        (ignored_directory / "data.bin").write_bytes(b"ignore")
+        ignore = shutil.ignore_patterns("wsc-local-acp-*.php")
+        self.assertEqual(cli.snapshot_site_bytes(self.site, ignore), len(b"fixture") + len(b"include"))
+
+    def test_snapshot_can_complete_when_the_space_estimate_is_unavailable(self):
+        self.snapshot_context()
+        with (
+            patch("sys.stderr") as output,
+            patch.object(cli.shutil, "disk_usage", side_effect=OSError(errno.EIO)),
+        ):
+            snapshot = cli.snapshot("test")
+        self.assertIn("Snapshot-Speicherschätzung nicht verfügbar.", output.write.call_args_list[0].args[0])
         self.assertEqual((snapshot / "site/global.php").read_bytes(), b"fixture")
+        self.assertTrue((snapshot / "manifest.json").is_file())
 
     def test_failed_copy_removes_only_its_incomplete_snapshot_and_restarts(self):
         _, _, action, _ = self.snapshot_context()

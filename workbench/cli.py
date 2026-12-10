@@ -1748,6 +1748,22 @@ def copy_snapshot_file(source: str | Path, destination: str | Path) -> str:
     return os.fspath(shutil.copy2(source, destination))
 
 
+def snapshot_site_bytes(site: Path, ignore) -> int:
+    """Estimate the logical bytes of files that a full copy would include."""
+    total = 0
+    entries = list(site.iterdir())
+    excluded = set(ignore(os.fspath(site), [entry.name for entry in entries]))
+    for entry in entries:
+        if entry.name in excluded:
+            continue
+        info = entry.stat()
+        if stat.S_ISDIR(info.st_mode):
+            total += snapshot_site_bytes(entry, ignore)
+        else:
+            total += info.st_size
+    return total
+
+
 def snapshot(name: str, export: bool = False) -> Path:
     cfg, root, _ = read_project(name)
     status = project_status(name)
@@ -1757,6 +1773,10 @@ def snapshot(name: str, export: bool = False) -> Path:
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     target = root / "exports" / f"{name}-{stamp}.tar.gz" if export else root / "snapshots" / f"{stamp}"
     target.parent.mkdir(parents=True, exist_ok=True)
+    ignore_site = shutil.ignore_patterns(
+        "wsc-local-check.html", "wsc-local-browser-check.php", "wsc-recovery.php",
+        "wsc-recovery-auth.php", "wsc-local-acp-*.php",
+    )
     work = Path(tempfile.mkdtemp(prefix="wsc-snapshot-"))
     target_owned = False
     try:
@@ -1776,7 +1796,7 @@ def snapshot(name: str, export: bool = False) -> Path:
         database.write_text(dump.stdout, encoding="utf-8")
         if export:
             export_site = work / "site"
-            shutil.copytree(root / "site", export_site, ignore=shutil.ignore_patterns("wsc-local-check.html", "wsc-local-browser-check.php", "wsc-recovery.php", "wsc-recovery-auth.php", "wsc-local-acp-*.php"))
+            shutil.copytree(root / "site", export_site, ignore=ignore_site)
             redact_export_database_config(export_site)
             manifest = {"schema": 1, "project": name, "created_at": datetime.now(timezone.utc).isoformat(), "files_sha256": tree_hash(export_site), "database_sha256": file_hash(database), "suite_version": cfg["suite_version"], "php_version": cfg["php_version"]}
             (work / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
@@ -1818,9 +1838,16 @@ WoltLab-Handbuch (eigene Anleitung und Quellen):
         else:
             target.mkdir()
             target_owned = True
-            shutil.copytree(root / "site", target / "site",
-                            ignore=shutil.ignore_patterns("wsc-local-check.html", "wsc-local-browser-check.php", "wsc-recovery.php", "wsc-recovery-auth.php", "wsc-local-acp-*.php"),
-                            copy_function=copy_snapshot_file)
+            try:
+                full_copy_bytes = snapshot_site_bytes(root / "site", ignore_site) + database.stat().st_size
+                free_bytes = shutil.disk_usage(target).free
+            except OSError:
+                estimate = "Snapshot-Speicherschätzung nicht verfügbar."
+            else:
+                estimate = (f"Snapshot ohne Copy-on-Write (geschätzt): {full_copy_bytes / 1024**2:.1f} MiB. "
+                            f"Am Ziel frei: {free_bytes / 1024**2:.1f} MiB.")
+            print(estimate, file=sys.stderr, flush=True)
+            shutil.copytree(root / "site", target / "site", ignore=ignore_site, copy_function=copy_snapshot_file)
             shutil.copy2(database, target / "database.sql")
             meta = {"schema": 1, "project": name, "created_at": datetime.now(timezone.utc).isoformat(), "files_sha256": tree_hash(target / "site"), "database_sha256": file_hash(database), "suite_version": cfg["suite_version"], "php_version": cfg["php_version"]}
             (target / "manifest.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
