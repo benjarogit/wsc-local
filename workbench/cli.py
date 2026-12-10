@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import http.cookiejar
 import hashlib
 import html
@@ -16,6 +17,7 @@ import shutil
 import shlex
 import socket
 import ssl
+import stat
 import subprocess
 import sys
 import tarfile
@@ -1728,19 +1730,38 @@ def redact_export_database_config(site: Path) -> None:
     config.write_text(content, encoding="utf-8")
 
 
+def copy_snapshot_file(source: str | Path, destination: str | Path) -> str:
+    if sys.platform == "linux" and stat.S_ISREG(Path(source).stat().st_mode):
+        import fcntl
+
+        # Older supported Python releases do not expose the Linux FICLONE constant.
+        clone_request = getattr(fcntl, "FICLONE", 0x40049409)
+        with Path(source).open("rb") as original, Path(destination).open("xb") as copy:
+            try:
+                fcntl.ioctl(copy.fileno(), clone_request, original.fileno())
+            except OSError as error:
+                if error.errno not in {errno.EXDEV, errno.EINVAL, errno.ENOTTY, errno.EOPNOTSUPP, errno.ENOSYS}:
+                    raise
+            else:
+                shutil.copystat(source, destination)
+                return os.fspath(destination)
+    return os.fspath(shutil.copy2(source, destination))
+
+
 def snapshot(name: str, export: bool = False) -> Path:
     cfg, root, _ = read_project(name)
     status = project_status(name)
     if not status.get("files_available"):
         raise ValueError("WSC-Dateien fehlen. Für einen vollständigen Stand muss site/global.php vorhanden sein.")
     was_running = status["running"]
-    if was_running:
-        action(name, "stop", "stop", "--timeout", "60")
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     target = root / "exports" / f"{name}-{stamp}.tar.gz" if export else root / "snapshots" / f"{stamp}"
     target.parent.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix="wsc-snapshot-"))
+    target_owned = False
     try:
+        if was_running:
+            action(name, "stop", "stop", "--timeout", "60")
         database = work / "database.sql"
         up = compose(name, "up", "-d", "--wait", "database")
         if up.returncode:
@@ -1759,6 +1780,8 @@ def snapshot(name: str, export: bool = False) -> Path:
             redact_export_database_config(export_site)
             manifest = {"schema": 1, "project": name, "created_at": datetime.now(timezone.utc).isoformat(), "files_sha256": tree_hash(export_site), "database_sha256": file_hash(database), "suite_version": cfg["suite_version"], "php_version": cfg["php_version"]}
             (work / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+            target.touch(exist_ok=False)
+            target_owned = True
             with tarfile.open(target, "w:gz") as archive:
                 archive.add(export_site, arcname="site")
                 archive.add(database, arcname="database.sql")
@@ -1794,17 +1817,21 @@ WoltLab-Handbuch (eigene Anleitung und Quellen):
                 raise RuntimeError("Server-Export ist leer oder unvollständig.")
         else:
             target.mkdir()
-            shutil.copytree(root / "site", target / "site", ignore=shutil.ignore_patterns("wsc-local-check.html", "wsc-local-browser-check.php", "wsc-recovery.php", "wsc-recovery-auth.php", "wsc-local-acp-*.php"))
+            target_owned = True
+            shutil.copytree(root / "site", target / "site",
+                            ignore=shutil.ignore_patterns("wsc-local-check.html", "wsc-local-browser-check.php", "wsc-recovery.php", "wsc-recovery-auth.php", "wsc-local-acp-*.php"),
+                            copy_function=copy_snapshot_file)
             shutil.copy2(database, target / "database.sql")
             meta = {"schema": 1, "project": name, "created_at": datetime.now(timezone.utc).isoformat(), "files_sha256": tree_hash(target / "site"), "database_sha256": file_hash(database), "suite_version": cfg["suite_version"], "php_version": cfg["php_version"]}
             (target / "manifest.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
             if file_hash(target / "database.sql") != meta["database_sha256"] or tree_hash(target / "site") != meta["files_sha256"]:
                 raise RuntimeError("Snapshot-Prüfsumme stimmt nicht; Snapshot wird verworfen.")
     except Exception:
-        if target.is_dir():
-            shutil.rmtree(target, ignore_errors=True)
-        elif target.exists():
-            target.unlink()
+        if target_owned:
+            if export:
+                target.unlink(missing_ok=True)
+            else:
+                shutil.rmtree(target, ignore_errors=True)
         raise
     finally:
         shutil.rmtree(work, ignore_errors=True)
