@@ -1118,9 +1118,16 @@ def core_installation_result(payload: Any, queue_id: str) -> tuple[str, str | No
     return queue_id, node
 
 
+def https_binding_lock(root: Path):
+    return project_write_lock(root / ".https-binding.lock", "Die HTTPS-Bindung für dieses Projekt wird bereits geprüft.")
+
+
 def install_woltlab(name: str, language: str | None = None) -> str:
     _, root, _ = read_project(name)
-    with project_write_lock(root / CORE_ZIP_IMPORT_LOCK, "Für dieses Projekt läuft bereits ein Core-Import oder eine Installation."):
+    with (
+        https_binding_lock(root),
+        project_write_lock(root / CORE_ZIP_IMPORT_LOCK, "Für dieses Projekt läuft bereits ein Core-Import oder eine Installation."),
+    ):
         require_finished_core_zip_import(root)
         return _prepare_woltlab_installation(name, language)
 
@@ -1154,12 +1161,12 @@ def _install_woltlab(name: str) -> str:
     values = parse_env(secret)
     if (cfg["https_port"] == STANDARD_HTTPS_PORT or profile_for(cfg["suite_version"]).get("requires_https")) and not cfg.get("tls_enabled"):
         write_install_state(root, "running", "Lokales HTTPS-Zertifikat einrichten")
-        local_tls(name, True, confirmed=True)
+        _local_tls(name, True, confirmed=True)
         cfg, root, secret = read_project(name)
         values = parse_env(secret)
     runtime = "Apache mit PHP" if cfg.get("webserver") == "apache" else "Nginx und PHP-FPM"
     write_install_state(root, "running", f"{runtime} bauen und starten – beim ersten Mal kann das mehrere Minuten dauern")
-    start_output = action(name, "start", "up", "-d", "--wait", "--wait-timeout", "180")
+    start_output = _project_action(name, "start", "up", "-d", "--wait", "--wait-timeout", "180")
     cfg, root, secret = read_project(name)
     values = parse_env(secret)
     public_base = cfg["url"].rstrip("/") + "/"
@@ -1524,7 +1531,7 @@ def docker_network_hint(output: str) -> str:
 def action(name: str, command: str, *args: str) -> str:
     if command == "start":
         _, root, _ = read_project(name)
-        with project_write_lock(root / ".https-binding.lock", "Die HTTPS-Bindung für dieses Projekt wird bereits geprüft."):
+        with https_binding_lock(root):
             return _project_action(name, command, *args)
     return _project_action(name, command, *args)
 
@@ -1900,7 +1907,7 @@ def configure_standard_https(name: str, address: str) -> str:
     _, root, _ = read_project(name)
     with project_write_lock(PROJECTS / ".standard-https.lock", "Die HTTPS-Portreservierung wird bereits geprüft."):
         with (
-            project_write_lock(root / ".https-binding.lock", "Die HTTPS-Bindung für dieses Projekt wird bereits geprüft."),
+            https_binding_lock(root),
             project_write_lock(root / CORE_ZIP_IMPORT_LOCK, "Für dieses Projekt läuft ein Core-Import oder eine Installation."),
         ):
             require_finished_core_zip_import(root)
@@ -1945,6 +1952,12 @@ def https_authority(domain: str, port: int) -> str:
 
 
 def local_tls(name: str, enable: bool, confirmed: bool = False) -> str:
+    _, root, _ = read_project(name)
+    with https_binding_lock(root):
+        return _local_tls(name, enable, confirmed)
+
+
+def _local_tls(name: str, enable: bool, confirmed: bool) -> str:
     cfg, root, _ = read_project(name)
     if not cfg.get("browser_gate_token"):
         cfg["browser_gate_token"] = os.urandom(16).hex()

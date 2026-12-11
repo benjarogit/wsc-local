@@ -152,6 +152,23 @@ class StandardHttpsTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "HTTPS-Bindung"):
                 cli.configure_standard_https("lock-test", "127.0.0.2")
 
+    def test_binding_blocks_tls_changes_and_installation(self):
+        _, root, env = self.create("lock-setup")
+        config = root / "wsc-local.json"
+        compose = root / "compose.yaml"
+        previous = (config.read_bytes(), env.read_bytes(), compose.read_bytes())
+        with (cli.project_write_lock(root / ".https-binding.lock", "occupied"),
+              patch.object(cli.subprocess, "run", return_value=CompletedProcess([], 1, "", "fixture")) as mkcert,
+              patch.object(cli, "_prepare_woltlab_installation") as prepare):
+            for enable in (True, False):
+                with self.subTest(enable=enable), self.assertRaisesRegex(RuntimeError, "HTTPS-Bindung"):
+                    cli.local_tls("lock-setup", enable, confirmed=True)
+            with self.assertRaisesRegex(RuntimeError, "HTTPS-Bindung"):
+                cli.install_woltlab("lock-setup")
+            mkcert.assert_not_called()
+            prepare.assert_not_called()
+        self.assertEqual(previous, (config.read_bytes(), env.read_bytes(), compose.read_bytes()))
+
     def test_failed_configuration_write_restores_previous_binding(self):
         _, root, env = self.create("rollback")
         config = root / "wsc-local.json"
@@ -183,9 +200,9 @@ class StandardHttpsTests(unittest.TestCase):
                     b"{}", b'{"host_ok":true,"cookie_ok":true,"https_ok":true}', b'{"unlocked":true}',
                     b'<form><input type="hidden" name="step" value="showSystemRequirements"></form>',
                 ]
-                with patch.object(cli, "action"), patch.object(cli.urllib.request, "build_opener", return_value=opener), patch.object(cli, "_post_setup_step", side_effect=RuntimeError("fixture stop")) as post:
+                with patch.object(cli, "_project_action"), patch.object(cli.urllib.request, "build_opener", return_value=opener), patch.object(cli, "_post_setup_step", side_effect=RuntimeError("fixture stop")) as post:
                     with self.assertRaisesRegex(RuntimeError, "fixture stop"):
-                        cli._install_woltlab(name)
+                        cli.install_woltlab(name)
                 self.assertEqual(f"https://{authority}/install.php", post.call_args.args[1])
                 self.assertEqual(authority, post.call_args.kwargs["host_header"])
 
