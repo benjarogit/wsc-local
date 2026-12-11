@@ -2217,7 +2217,7 @@ WoltLab-Handbuch (eigene Anleitung und Quellen):
             if was_running:
                 action(name, "start", "up", "-d")
             else:
-                action(name, "stop", "down")
+                action(name, "stop", "stop", "--timeout", "60")
         except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired) as exc:
             status_error = f"Der vorherige Projektzustand konnte nicht wiederhergestellt werden.\n{exc}"
             if backup_verified:
@@ -2274,6 +2274,7 @@ def restore(name: str, archive: Path, yes: bool = False) -> str:
         answer = input(f"Restore für '{name}' überschreibt aktuelle Dateien und Datenbank. Fortfahren? [ja/NEIN] ")
         if answer.strip().lower() != "ja":
             return "Abgebrochen."
+    require_finished_core_zip_import(root)
     if archive.is_dir():
         snap = archive
         manifest = json.loads((snap / "manifest.json").read_text(encoding="utf-8"))
@@ -2309,25 +2310,33 @@ def restore(name: str, archive: Path, yes: bool = False) -> str:
         except Exception:
             shutil.rmtree(work, ignore_errors=True)
             raise
-    was_running = project_status(name)["running"]
     restored = False
+    stop_attempted = False
+    staging = None
     try:
+        sql_text = dump.read_text(encoding="utf-8")
+        was_running = project_status(name)["running"]
         if (root / "site/global.php").is_file():
             safety_copy = snapshot(name)
             print(f"Sicherung vor Restore: {safety_copy}")
-        action(name, "stop", "down")
-        replacement = root / ".site-restore"
-        shutil.rmtree(replacement, ignore_errors=True)
-        shutil.copytree(site, replacement)
+        staging = Path(tempfile.mkdtemp(prefix=".wsc-restore-", dir=root))
+        replacement = staging / "site"
+        shutil.copytree(site, replacement, copy_function=copy_snapshot_file)
         config_updated = align_database_config(replacement, secret)
-        action(name, "start database", "up", "-d", "--wait", "database")
+        # A restore only needs stopped services. Removing the Compose network
+        # would require allocating a subnet before the database could be started.
+        stop_attempted = True
+        action(name, "stop", "stop", "--timeout", "60")
+        database = compose(name, "up", "-d", "--wait", "database")
+        if database.returncode:
+            raise RuntimeError(database.stderr.strip() or "Datenbank konnte für den Restore nicht gestartet werden.")
         db_client, root_var, database_var = _database_client(cfg)
         drop_command = f'{db_client} -uroot -p"${root_var}" -e "DROP DATABASE IF EXISTS woltlab; CREATE DATABASE woltlab;"'
         proc = compose(name, "exec", "-T", "database", "sh", "-lc", drop_command, timeout=900)
         if proc.returncode:
             raise RuntimeError("Datenbank konnte für den Restore nicht vorbereitet werden: " + proc.stderr.strip())
         import_command = f'{db_client} -uroot -p"${root_var}" "${database_var}"'
-        sql = compose(name, "exec", "-T", "database", "sh", "-lc", import_command, input_text=dump.read_text(encoding="utf-8"), timeout=900)
+        sql = compose(name, "exec", "-T", "database", "sh", "-lc", import_command, input_text=sql_text, timeout=900)
         if sql.returncode:
             raise RuntimeError("Datenbank-Restore fehlgeschlagen: " + sql.stderr.strip() + (f" Die vorherige Sicherung liegt unter {safety_copy}." if 'safety_copy' in locals() else ""))
         old = root / ".site-before-restore"
@@ -2350,14 +2359,19 @@ def restore(name: str, archive: Path, yes: bool = False) -> str:
             message += " Prüfe config.inc.php und Datenbankzugangsdaten; automatische Anpassung war mit diesem Dateiformat nicht möglich."
         return message
     finally:
+        if staging is not None:
+            shutil.rmtree(staging, ignore_errors=True)
         if 'work' in locals():
             shutil.rmtree(work, ignore_errors=True)
         if restored and was_running:
             action(name, "start", "up", "-d")
-        elif not restored:
-            action(name, "cleanup", "down")
-        else:
-            action(name, "cleanup", "down")
+        elif stop_attempted:
+            try:
+                action(name, "stop", "stop", "--timeout", "60")
+            except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired) as exc:
+                if restored:
+                    raise
+                print(f"Projekt konnte nach fehlgeschlagenem Restore nicht angehalten werden: {exc}", file=sys.stderr)
 
 
 def parse_env(path: Path) -> dict[str, str]:
