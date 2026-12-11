@@ -143,6 +143,56 @@ class SnapshotReflinksTests(unittest.TestCase):
         self.assertEqual(action.call_args_list, [call("test", "stop", "stop", "--timeout", "60"),
                                                 call("test", "start", "up", "-d")])
 
+    def test_failed_restart_reports_verified_snapshot_and_preserves_its_files(self):
+        _, _, action, _ = self.snapshot_context()
+        action.side_effect = [None, RuntimeError("Docker startup failed")]
+        with self.assertRaises(RuntimeError) as error:
+            cli.snapshot("test")
+
+        snapshot, = (self.root / "snapshots").iterdir()
+        self.assertIn(f"Sicherung erstellt: {snapshot}", str(error.exception))
+        self.assertIn("Projektzustand konnte nicht wiederhergestellt werden", str(error.exception))
+        self.assertIn("Docker startup failed", str(error.exception))
+        manifest = json.loads((snapshot / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["files_sha256"], cli.tree_hash(snapshot / "site"))
+        self.assertEqual(manifest["database_sha256"], cli.file_hash(snapshot / "database.sql"))
+
+    def test_restart_failure_does_not_replace_the_original_snapshot_error(self):
+        _, _, action, _ = self.snapshot_context()
+        action.side_effect = [None, RuntimeError("Docker startup failed")]
+        with (
+            patch("sys.stderr") as output,
+            patch.object(cli, "copy_snapshot_file", side_effect=OSError(errno.ENOSPC, "disk capacity")),
+        ):
+            with self.assertRaisesRegex(shutil.Error, "disk capacity"):
+                cli.snapshot("test")
+        stderr = "".join(write_call.args[0] for write_call in output.write.call_args_list)
+        self.assertIn("Docker startup failed", stderr)
+        self.assertEqual(list((self.root / "snapshots").iterdir()), [])
+
+    def test_start_port_conflict_keeps_standard_https_project_binding(self):
+        cfg = {"browser_gate_token": "fixture", "https_port": 443, "url": "https://127.0.0.3"}
+        secret = self.root / "secret"
+        project = self.root / "wsc-local.json"
+        secret_contents = "HTTP_PORT=8087\nHTTPS_PORT=443\nMAIL_PORT=8089\n"
+        secret.write_text(secret_contents, encoding="utf-8")
+        project.write_text(json.dumps(cfg), encoding="utf-8")
+        startup = SimpleNamespace(returncode=1, stdout="", stderr="bind: address already in use")
+        with (
+            patch.object(cli, "read_project", return_value=(cfg, self.root, secret)),
+            patch.object(cli, "ensure_fastcgi_request_metadata", return_value=False),
+            patch.object(cli, "compose", return_value=startup) as compose,
+        ):
+            with self.assertRaisesRegex(RuntimeError, r"HTTPS auf Port 443 behalten ihre Portzuordnung") as error:
+                cli.action("test", "start", "up", "-d")
+
+        compose.assert_called_once_with("test", "up", "-d")
+        runtime_log = self.root / "logs/runtime.log"
+        self.assertIn(str(runtime_log), str(error.exception))
+        self.assertEqual(runtime_log.read_text(encoding="utf-8"), startup.stderr)
+        self.assertEqual(secret.read_text(encoding="utf-8"), secret_contents)
+        self.assertEqual(json.loads(project.read_text(encoding="utf-8")), cfg)
+
     def test_same_timestamp_cannot_remove_or_overwrite_a_prior_artifact(self):
         self.snapshot_context()
         fixed = cli.datetime(2026, 12, 10, 12, 0, 0, tzinfo=cli.timezone.utc)

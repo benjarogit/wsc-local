@@ -1258,8 +1258,11 @@ def buffer_pool_system_check() -> dict[str, str]:
 
 
 def action(name: str, command: str, *args: str) -> str:
-    if args[:2] == ("up", "-d"):
+    starting = args[:2] == ("up", "-d")
+    fixed_https_port = False
+    if starting:
         cfg, root, _ = read_project(name)
+        fixed_https_port = cfg.get("https_port") == 443
         if not cfg.get("browser_gate_token"):
             cfg["browser_gate_token"] = os.urandom(16).hex()
             (root / "wsc-local.json").write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -1274,11 +1277,16 @@ def action(name: str, command: str, *args: str) -> str:
     output = (result.stdout + result.stderr).strip()
     # Ports can become occupied between project creation and first start.
     # Recover automatically and keep the project's files and database intact.
-    if result.returncode and args[:2] == ("up", "-d") and re.search(r"address already in use|port is already allocated|bind: address", output, re.I):
+    port_conflict = (
+        result.returncode != 0
+        and starting
+        and re.search(r"address already in use|port is already allocated|bind: address", output, re.I) is not None
+    )
+    if port_conflict and not fixed_https_port:
+        cfg, root, secret = read_project(name)
         stopped = compose(name, "down", "--remove-orphans")
         if stopped.returncode:
             raise RuntimeError("Der belegte Port wurde erkannt, aber Docker konnte die teilweise gestarteten Container nicht sauber anhalten. Bitte unter „Prüfen“ die Docker-Logs ansehen.\n\n" + (stopped.stderr or stopped.stdout).strip())
-        cfg, root, secret = read_project(name)
         env = dict(line.split("=", 1) for line in secret.read_text(encoding="utf-8").splitlines() if "=" in line)
         old_ports = {int(env[key]) for key in ("HTTP_PORT", "HTTPS_PORT", "MAIL_PORT") if key in env}
         tried = set(old_ports)
@@ -1314,8 +1322,13 @@ def action(name: str, command: str, *args: str) -> str:
         log_dir.mkdir(exist_ok=True)
         (log_dir / "runtime.log").write_text(output, encoding="utf-8")
         detail = re.sub(r"\x1b\[[0-9;]*m", "", output)[-2200:]
+        if port_conflict:
+            raise RuntimeError(
+                "Ein lokaler Projektport ist belegt. Projekte mit HTTPS auf Port 443 behalten ihre Portzuordnung.\n"
+                f"runtime.log: {log_dir / 'runtime.log'}\n\n{detail}"
+            )
         raise RuntimeError(f"Docker konnte den Vorgang „{command}“ nicht abschließen. Das vollständige Protokoll liegt unter {log_dir / 'runtime.log'}.\n{detail}")
-    if args[:2] == ("up", "-d"):
+    if starting:
         _, root, _ = read_project(name)
         (root / "logs/runtime.log").unlink(missing_ok=True)
     return output or f"{command}: fertig"
@@ -1779,6 +1792,7 @@ def snapshot(name: str, export: bool = False) -> Path:
     )
     work = Path(tempfile.mkdtemp(prefix="wsc-snapshot-"))
     target_owned = False
+    backup_verified = False
     try:
         if was_running:
             action(name, "stop", "stop", "--timeout", "60")
@@ -1853,6 +1867,7 @@ WoltLab-Handbuch (eigene Anleitung und Quellen):
             (target / "manifest.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
             if file_hash(target / "database.sql") != meta["database_sha256"] or tree_hash(target / "site") != meta["files_sha256"]:
                 raise RuntimeError("Snapshot-Prüfsumme stimmt nicht; Snapshot wird verworfen.")
+        backup_verified = True
     except Exception:
         if target_owned:
             if export:
@@ -1862,10 +1877,16 @@ WoltLab-Handbuch (eigene Anleitung und Quellen):
         raise
     finally:
         shutil.rmtree(work, ignore_errors=True)
-        if was_running:
-            action(name, "start", "up", "-d")
-        else:
-            action(name, "stop", "down")
+        try:
+            if was_running:
+                action(name, "start", "up", "-d")
+            else:
+                action(name, "stop", "down")
+        except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired) as exc:
+            status_error = f"Der vorherige Projektzustand konnte nicht wiederhergestellt werden.\n{exc}"
+            if backup_verified:
+                raise RuntimeError(f"Sicherung erstellt: {target}\n{status_error}") from exc
+            print(status_error, file=sys.stderr)
     return target
 
 
