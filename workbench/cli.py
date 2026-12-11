@@ -8,6 +8,7 @@ import html
 import http.client
 from html.parser import HTMLParser
 import io
+import ipaddress
 import json
 import locale
 import os
@@ -120,6 +121,20 @@ def buffer_pool_mib(cfg: dict[str, Any]) -> int:
     return value
 
 
+def is_ipv4_loopback(host: str) -> bool:
+    try:
+        return ipaddress.IPv4Address(host).is_loopback
+    except ipaddress.AddressValueError:
+        return False
+
+
+def https_bind_address(cfg: dict[str, Any]) -> str:
+    address = ipaddress.IPv4Address(cfg.get("https_bind_address", "127.0.0.1"))
+    if not address.is_loopback:
+        raise ValueError("Die HTTPS-Adresse muss eine lokale IPv4-Loopback-Adresse sein.")
+    return str(address)
+
+
 def compose_text(root: Path, cfg: dict[str, Any]) -> str:
     # All bind paths are absolute to keep Compose independent of the caller's working directory.
     site = root / "site"
@@ -144,7 +159,7 @@ def compose_text(root: Path, cfg: dict[str, Any]) -> str:
         PHP_VERSION: {cfg["php_version"]}
     ports:
       - "127.0.0.1:${{HTTP_PORT}}:80"
-      - "127.0.0.1:${{HTTPS_PORT}}:443"
+      - "{https_bind_address(cfg)}:${{HTTPS_PORT}}:443"
     volumes:
       - {site.as_posix()}:/var/www/html
       - {root.as_posix()}/config/php.ini:/usr/local/etc/php/conf.d/99-wsc.ini:ro
@@ -191,7 +206,7 @@ def compose_text(root: Path, cfg: dict[str, Any]) -> str:
     image: nginx:stable-alpine
     ports:
       - "127.0.0.1:${{HTTP_PORT}}:80"
-      - "127.0.0.1:${{HTTPS_PORT}}:443"
+      - "{https_bind_address(cfg)}:${{HTTPS_PORT}}:443"
     volumes:
       - {site.as_posix()}:/var/www/html:ro
       - {root.as_posix()}/config/nginx.conf:/etc/nginx/conf.d/default.conf:ro
@@ -412,14 +427,16 @@ def reserved_ports(exclude: str = "") -> set[int]:
         if name == exclude:
             continue
         cfg, _, _ = read_project(name)
-        ports.update(int(cfg[key]) for key in ("http_port", "https_port", "mail_port") if key in cfg)
+        ports.update(int(cfg[key]) for key in ("http_port", "mail_port") if key in cfg)
+        if "https_port" in cfg and https_bind_address(cfg) == "127.0.0.1":
+            ports.add(int(cfg["https_port"]))
     return ports
 
 
-def port_taken(port: int) -> bool:
+def port_taken(port: int, address: str = "127.0.0.1") -> bool:
     import socket
     with socket.socket() as sock:
-        return sock.connect_ex(("127.0.0.1", port)) == 0
+        return sock.connect_ex((address, port)) == 0
 
 
 def install_zip(zip_path: Path, destination: Path) -> None:
@@ -946,7 +963,9 @@ class _IPv4HTTPSConnection(http.client.HTTPSConnection):
     """Connect over IPv4 but preserve hostname for TLS SNI and cookie scope."""
 
     def connect(self) -> None:
-        sock = socket.create_connection(("127.0.0.1", self.port), self.timeout, self.source_address)
+        host = self.host
+        address = host if is_ipv4_loopback(host) else "127.0.0.1"
+        sock = socket.create_connection((address, self.port), self.timeout, self.source_address)
         self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
 
 
@@ -958,6 +977,19 @@ class _IPv4HTTPHandler(urllib.request.HTTPHandler):
 class _IPv4HTTPSHandler(urllib.request.HTTPSHandler):
     def https_open(self, req: urllib.request.Request) -> Any:
         return self.do_open(lambda host, **kwargs: _IPv4HTTPSConnection(host, context=self._context, **kwargs), req)
+
+
+class _SetupOriginHandler(urllib.request.BaseHandler):
+    """Keep automatic setup form submissions and redirects on the selected project."""
+
+    def __init__(self, base: str):
+        origin = urllib.parse.urlsplit(base)
+        self.origin = origin.scheme, origin.netloc.lower()
+
+    def default_open(self, request: urllib.request.Request) -> None:
+        target = urllib.parse.urlsplit(request.full_url)
+        if (target.scheme, target.netloc.lower()) != self.origin:
+            raise RuntimeError("Die WoltLab-Einrichtung hat ein Ziel außerhalb des gewählten Projekts angegeben.")
 
 
 def write_install_state(root: Path, state: str, stage: str, error: str = "") -> None:
@@ -1013,6 +1045,63 @@ def verify_page_language(page: str, language: str) -> None:
     match = re.search(r"<html\b[^>]*\slang\s*=\s*[\"']([a-zA-Z_-]+)[\"']", page, re.I)
     if not match or re.split('[-_]', match.group(1).lower())[0] != language:
         raise RuntimeError('WoltLab wurde nicht in der gewählten Sprache eingerichtet. Die Installation wird nicht als einsatzbereit markiert.')
+
+
+def core_installation_queue(page: str) -> tuple[str, bool]:
+    modern = re.findall(r'\bvoid\s+startInstallation\(([1-9][0-9]*)\)', page)
+    legacy = re.findall(r'\bnew\s+WCF\.ACP\.Package\.Installation\(([1-9][0-9]*)\)', page)
+    if len(modern) == 1 and not legacy and 'WoltLabSuite/Core/Acp/Component/Package/Installation' in page:
+        return modern[0], True
+    if len(legacy) == 1 and not modern:
+        return legacy[0], False
+    raise RuntimeError("Die WoltLab-Core-Warteschlange konnte auf der ACP-Setup-Seite nicht eindeutig erkannt werden.")
+
+
+def core_installation_request(base: str, host: str, fields: dict[str, Any], xsrf: str,
+                              modern: bool) -> urllib.request.Request:
+    endpoint = urllib.parse.urljoin(base, "acp/index.php?install-package/&")
+    headers = {"User-Agent": "wsc-local/Workbench", "X-Requested-With": "XMLHttpRequest", "Host": host}
+    values = urllib.parse.urlencode(fields)
+    if modern:
+        headers["X-XSRF-TOKEN"] = xsrf
+        return urllib.request.Request(endpoint + values, headers=headers, method="POST")
+    endpoint += urllib.parse.urlencode({"t": xsrf})
+    return urllib.request.Request(endpoint, data=values.encode("utf-8"), headers=headers, method="POST")
+
+
+def read_core_installation_response(opener: urllib.request.OpenerDirector, request: urllib.request.Request) -> Any:
+    try:
+        with opener.open(request, timeout=300) as result:
+            return json.loads(result.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(f"WoltLab-Core-Warteschlange meldete HTTP {exc.code}.") from None
+    except (OSError, http.client.HTTPException):
+        raise RuntimeError("Verbindung zur WoltLab-Core-Warteschlange fehlgeschlagen.") from None
+    except json.JSONDecodeError:
+        raise RuntimeError("Die WoltLab-Core-Warteschlange lieferte keine gültige Antwort.") from None
+
+
+def core_installation_result(payload: Any, queue_id: str) -> tuple[str, str | None]:
+    if isinstance(payload, dict) and "returnValues" in payload:
+        payload = payload["returnValues"]
+    if not isinstance(payload, dict):
+        raise RuntimeError("Die WoltLab-Core-Warteschlange lieferte keine gültige Antwort.")
+    step = payload.get("step")
+    if step == "success":
+        return queue_id, None
+    if step != "install":
+        raise RuntimeError("WoltLab konnte die Core-Paketwarteschlange nicht abschließen.")
+    if payload.get("innerTemplate") is not None:
+        raise RuntimeError("Die WoltLab-Core-Installation benötigt eine manuelle Eingabe, die wsc-local nicht sicher ausfüllen kann.")
+    current_queue = payload.get("queueID")
+    if current_queue is not None:
+        if type(current_queue) not in (int, str) or not re.fullmatch(r"[1-9][0-9]*", str(current_queue)):
+            raise RuntimeError("Die WoltLab-Core-Warteschlange lieferte eine ungültige Kennung.")
+        queue_id = str(current_queue)
+    node = payload.get("node")
+    if not isinstance(node, str) or not node:
+        raise RuntimeError("Die WoltLab-Core-Warteschlange lieferte keinen gültigen nächsten Schritt.")
+    return queue_id, node
 
 
 def install_woltlab(name: str, language: str | None = None) -> str:
@@ -1075,6 +1164,7 @@ def _install_woltlab(name: str) -> str:
         urllib.request.HTTPCookieProcessor(jar),
         _IPv4HTTPHandler(),
         _IPv4HTTPSHandler(context=context) if context else _IPv4HTTPSHandler(),
+        _SetupOriginHandler(base),
     )
     token = os.urandom(16).hex()
     install_stage = "Vorbereitung"
@@ -1142,46 +1232,26 @@ def _install_woltlab(name: str) -> str:
                 # WCFSetup only renders the ACP package-queue page. The browser
                 # normally runs this JavaScript queue to install com.woltlab.wcf;
                 # complete the same authenticated AJAX requests here.
-                xsrf = next((urllib.parse.unquote(cookie.value) for cookie in jar if cookie.name == "XSRF-TOKEN"), "")
-                if not xsrf:
-                    raise RuntimeError("WoltLab hat keine sichere ACP-Session für die Core-Installation erstellt.")
+                queue_id, modern = core_installation_queue(acp_page)
 
-                def install_queue(fields: dict[str, Any]) -> dict[str, Any]:
-                    endpoint = urllib.parse.urljoin(base, "acp/index.php?install-package/&t=" + urllib.parse.quote(xsrf, safe=""))
-                    request = urllib.request.Request(
-                        endpoint,
-                        data=urllib.parse.urlencode(fields).encode("utf-8"),
-                        headers={"User-Agent": "wsc-local/Workbench", "X-Requested-With": "XMLHttpRequest", "Host": host_header},
-                    )
-                    try:
-                        with opener.open(request, timeout=300) as result:
-                            payload = json.loads(result.read().decode("utf-8", "replace"))
-                    except urllib.error.URLError as exc:
-                        raise RuntimeError(f"Verbindung zur WoltLab-Core-Warteschlange fehlgeschlagen ({fields.get('step')}, {fields.get('node', 'prepare')}, {endpoint}): {exc}") from exc
-                    if isinstance(payload.get("returnValues"), dict):
-                        payload = payload["returnValues"]
-                    return payload
+                def install_queue(fields: dict[str, Any]) -> Any:
+                    xsrf = next((urllib.parse.unquote(cookie.value) for cookie in jar if cookie.name == "XSRF-TOKEN"), "")
+                    if not xsrf:
+                        raise RuntimeError("WoltLab hat keine sichere ACP-Session für die Core-Installation erstellt.")
+                    request = core_installation_request(base, host_header, fields, xsrf, modern)
+                    return read_core_installation_response(opener, request)
 
                 mark_stage("WoltLab-Core-Warteschlange vorbereiten")
-                queue_result = install_queue({"queueID": "1", "step": "prepare"})
-                queue_id = str(queue_result.get("queueID", "1"))
-                node = queue_result.get("node")
-                queue_step = queue_result.get("step")
+                queue_id, node = core_installation_result(install_queue({"queueID": queue_id, "step": "prepare"}), queue_id)
                 queue_count = 0
-                while queue_step == "install" and node:
-                    if queue_result.get("innerTemplate"):
-                        raise RuntimeError("Die WoltLab-Core-Installation benötigt eine manuelle Eingabe, die wsc-local nicht sicher ausfüllen kann.")
-                    mark_stage(f"WoltLab-Core installieren ({node})")
-                    queue_result = install_queue({"queueID": queue_id, "step": "install", "node": str(node)})
-                    queue_id = str(queue_result.get("queueID", queue_id))
-                    node = queue_result.get("node")
-                    queue_step = queue_result.get("step")
+                while node is not None:
                     queue_count += 1
                     if queue_count > 800:
                         raise RuntimeError("WoltLab hat ungewöhnlich viele Core-Installationsschritte angefordert; der Vorgang wurde sicher beendet.")
-                if queue_step != "success":
-                    detail = json.dumps(queue_result, ensure_ascii=False)[:500]
-                    raise RuntimeError(f"WoltLab konnte das Core-Paket nicht fertig installieren (Schritt: {queue_step or 'unbekannt'}). {detail}")
+                    mark_stage(f"WoltLab-Core installieren (Schritt {queue_count})")
+                    queue_id, node = core_installation_result(
+                        install_queue({"queueID": queue_id, "step": "install", "node": node}), queue_id
+                    )
                 # The license and mail pages are optional defaults for a new
                 # core-only local project. Complete WoltLab's own setup state
                 # through its OptionAction; license credentials remain unset
@@ -1254,6 +1324,7 @@ def _install_woltlab(name: str) -> str:
                 login_opener = urllib.request.build_opener(
                     urllib.request.ProxyHandler({}), urllib.request.HTTPCookieProcessor(login_jar),
                     _IPv4HTTPHandler(), _IPv4HTTPSHandler(context=context) if context else _IPv4HTTPSHandler(),
+                    _SetupOriginHandler(base),
                 )
                 login_url = urllib.parse.urljoin(base, "acp/")
                 with login_opener.open(local_request(login_url), timeout=45) as login_response:
@@ -1351,8 +1422,12 @@ def project_status(name: str) -> dict[str, Any]:
     web_row = next((row for row in rows if row.get("Service") == "web"), {})
     running = web_row.get("State") == "running"
     publishers = web_row.get("Publishers", [])
-    published = {int(item["TargetPort"]): int(item["PublishedPort"]) for item in publishers if item.get("URL") == "127.0.0.1" and item.get("PublishedPort")}
-    port_mismatch = running and any(published.get(target) != expected for target, expected in ((80, cfg["http_port"]), (443, cfg["https_port"])))
+    published = {
+        (item.get("URL"), int(item["TargetPort"]), int(item["PublishedPort"]))
+        for item in publishers if item.get("PublishedPort")
+    }
+    expected = {("127.0.0.1", 80, cfg["http_port"]), (https_bind_address(cfg), 443, cfg["https_port"])}
+    port_mismatch = running and not expected.issubset(published)
     status_error = "Docker veröffentlicht noch alte Ports. Klicke auf „Ports korrigieren & neu starten“." if port_mismatch else ""
     files_available = (root / "site/global.php").exists()
     state_file = root / "installation-state.json"
@@ -1424,6 +1499,14 @@ def buffer_pool_system_check() -> dict[str, str]:
 
 
 def action(name: str, command: str, *args: str) -> str:
+    if command == "start":
+        _, root, _ = read_project(name)
+        with project_write_lock(root / ".https-binding.lock", "Die HTTPS-Bindung für dieses Projekt wird bereits geprüft."):
+            return _project_action(name, command, *args)
+    return _project_action(name, command, *args)
+
+
+def _project_action(name: str, command: str, *args: str) -> str:
     if args[:2] == ("up", "-d"):
         cfg, root, _ = read_project(name)
         require_finished_core_zip_import(root)
@@ -1760,6 +1843,54 @@ def recovery_remove(name: str, confirmed: bool = False) -> str:
     return "Recovery-Datei und gegebenenfalls die offizielle Authentifizierungsdatei entfernt. Prüfe zusätzlich im Browser, dass /wsc-recovery.php nicht mehr erreichbar ist."
 
 
+def configure_standard_https(name: str, address: str) -> str:
+    """Reserve a dedicated loopback address before installing WoltLab."""
+    address = https_bind_address({"https_bind_address": address})
+    if address == "127.0.0.1":
+        raise ValueError("Für die Standardadresse beim Anlegen --standard-https verwenden.")
+    _, root, _ = read_project(name)
+    with project_write_lock(PROJECTS / ".standard-https.lock", "Die HTTPS-Portreservierung wird bereits geprüft."):
+        with (
+            project_write_lock(root / ".https-binding.lock", "Die HTTPS-Bindung für dieses Projekt wird bereits geprüft."),
+            project_write_lock(root / CORE_ZIP_IMPORT_LOCK, "Für dieses Projekt läuft ein Core-Import oder eine Installation."),
+        ):
+            require_finished_core_zip_import(root)
+            cfg, _, secret = read_project(name)
+            status = project_status(name)
+            if ((root / "site/global.php").exists() or cfg.get("tls_enabled") or status["running"]
+                or any(service["state"] in {"running", "restarting", "paused"} for service in status.get("services", []))):
+                raise ValueError("Eine zusätzliche HTTPS-Adresse ist nur vor der Einrichtung eines gestoppten Projekts möglich.")
+            for other in project_names():
+                if other == name:
+                    continue
+                other_cfg, _, _ = read_project(other)
+                if other_cfg["https_port"] == STANDARD_HTTPS_PORT and https_bind_address(other_cfg) == address:
+                    raise ValueError("HTTPS-Port 443 ist an dieser Loopback-Adresse bereits reserviert.")
+            if port_taken(STANDARD_HTTPS_PORT, address):
+                raise ValueError("HTTPS-Port 443 ist an dieser Loopback-Adresse belegt.")
+
+            # Set the instance-owned HTTPS port only. HTTP and Mail keep their bindings.
+            previous_env = secret.read_text(encoding="utf-8")
+            content, replaced = re.subn(r"^HTTPS_PORT=\d+$", f"HTTPS_PORT={STANDARD_HTTPS_PORT}", previous_env, flags=re.M)
+            if replaced != 1:
+                raise ValueError("Die lokale HTTPS-Portkonfiguration ist unvollständig.")
+            previous_cfg = dict(cfg)
+            cfg.update(https_port=STANDARD_HTTPS_PORT, https_bind_address=address)
+            compose_file = root / "compose.yaml"
+            previous_compose = compose_file.read_bytes()
+            updated_compose = compose_text(root, cfg)
+            try:
+                secret.write_text(content, encoding="utf-8")
+                _write_project_config(root, cfg)
+                compose_file.write_text(updated_compose, encoding="utf-8")
+            except OSError:
+                secret.write_text(previous_env, encoding="utf-8")
+                _write_project_config(root, previous_cfg)
+                compose_file.write_bytes(previous_compose)
+                raise
+    return f"HTTPS-Port 443 für '{name}' reserviert: https://{address}/"
+
+
 def https_authority(domain: str, port: int) -> str:
     return domain if port == STANDARD_HTTPS_PORT else f"{domain}:{port}"
 
@@ -1783,7 +1914,8 @@ def local_tls(name: str, enable: bool, confirmed: bool = False) -> str:
         if not mkcert:
             raise ValueError("mkcert ist nicht installiert. Anleitung: https://github.com/FiloSottile/mkcert")
         tls_env = tls_environment()
-        domain = f"{name}.localhost"
+        address = https_bind_address(cfg)
+        domain = f"{name}.localhost" if address == "127.0.0.1" else address
         ca = subprocess.run([mkcert, "-install"], capture_output=True, text=True, check=False, env=tls_env)
         if ca.returncode:
             raise RuntimeError("mkcert konnte das lokale CA-Zertifikat nicht einrichten. " + (ca.stderr or ca.stdout).strip())
@@ -2426,6 +2558,7 @@ def parser() -> argparse.ArgumentParser:
     x = sub.add_parser("service"); x.add_argument("name"); x.add_argument("service", choices=("mail",)); x.add_argument("action", choices=("start", "stop", "logs"))
     x = sub.add_parser("tls"); x.add_argument("name"); x.add_argument("action", choices=("enable", "disable")); x.add_argument("--yes", action="store_true")
     x = sub.add_parser("guide"); x.add_argument("name"); x.add_argument("topic", choices=("domain", "directory", "migration"))
+    x = sub.add_parser("https-address"); x.add_argument("name"); x.add_argument("address")
     x = sub.add_parser("restore"); x.add_argument("name"); x.add_argument("snapshot"); x.add_argument("--yes", action="store_true")
     x = sub.add_parser("import"); x.add_argument("source"); x.add_argument("name")
     code = sub.add_parser("code", help="Optionalen eigenen Code versionieren und mit GitHub verbinden")
@@ -2497,6 +2630,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "download-core": print(download_core_project(args.name, args.version, args.sha256))
         elif args.command == "uploads": print(update_upload_limits(args.name, args.size, args.apply, args.yes))
         elif args.command == "recovery": print(recovery_install(args.name, args.yes) if args.recovery_action == "install" else recovery_remove(args.name, args.yes))
+        elif args.command == "https-address": print(configure_standard_https(args.name, args.address))
         elif args.command == "tls": print(local_tls(args.name, args.action == "enable", args.yes))
         elif args.command == "service": print(service_action(args.name, args.service, args.action))
         elif args.command == "guide": print(guide(args.name, args.topic))

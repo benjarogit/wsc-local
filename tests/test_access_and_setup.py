@@ -15,6 +15,15 @@ class LoginTests(unittest.TestCase):
         for url in ('https://example.com', 'https://local.test', 'https://localhost.evil.test','https://user@localhost','file:///localhost','https://$bad.localhost','https://bad".localhost'):
             with self.subTest(url=url),self.assertRaises(ValueError): acp_login.local_origin(url)
         self.assertEqual(acp_login.local_origin('https://project.localhost:8081'),('https','project.localhost',8081))
+        self.assertEqual(acp_login.local_origin('https://127.0.0.2/'), ('https', '127.0.0.2', 443))
+        redirects = acp_login.LocalRedirects(('https', '127.0.0.2', 443))
+        with self.assertRaises(ValueError):
+            redirects.redirect_request(None, None, 302, '', {}, 'https://127.0.0.3/acp/')
+        config = {'url': 'https://127.0.0.3', 'https_bind_address': '127.0.0.2', 'https_port': 443}
+        with patch.object(acp_login, 'read_project', return_value=(config, None, None)):
+            with self.assertRaisesRegex(ValueError, 'HTTPS-Bindung'):
+                acp_login.prepare('project', 'browser-agent')
+
         redirects=acp_login.LocalRedirects(('https','project.localhost',8081))
         with self.assertRaises(ValueError):redirects.redirect_request(None,None,302,'',{},'https://other.localhost:8081/acp/')
 

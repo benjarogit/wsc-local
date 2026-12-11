@@ -21,6 +21,10 @@ Für eine neue Testinstallation kann die CLI HTTPS auf Port 443 reservieren. Mit
 
 **Standard HTTPS port.** For a new test installation, run `./wsc create test-forum --suite 6.3 --experimental --standard-https --zip /path/to/core.zip`, then `./wsc install test-forum`. The project uses `https://test-forum.localhost` with port 443 bound to `127.0.0.1`. HTTP and mail keep separate local ports. WSC Local uses the canonical domain without a port suffix and skips the Core workaround for high ports. If a required port is already in use, startup stops with the original port configuration in place.
 
+**Paralleles HTTPS ohne Core-Patch.** Bei einem vorbereiteten, gestoppten Projekt vor der WoltLab-Installation `./wsc https-address test-forum 127.0.0.2` aufrufen. `./wsc install test-forum` verwendet dann `https://127.0.0.2/`. Auf dieser Loopback-Adresse benötigt das Projekt einen eigenen freien Port 443. HTTP, Mail und der Standardport anderer Projekte bleiben erhalten. Die Adresse muss für Docker auf dem Host verfügbar sein.
+
+**Parallel HTTPS without a Core patch.** Before installing WoltLab in a prepared, stopped project, run `./wsc https-address test-forum 127.0.0.2`. Then `./wsc install test-forum` uses `https://127.0.0.2/`. Port 443 must be free on that loopback address. HTTP, mail and the standard HTTPS port of other projects keep their bindings. The address must be available to Docker on the host.
+
 ## Verifiziertes Core-ZIP aus lokalen Quellen
 
 Bei einem lokal gebauten Core-Installer kannst du Archiv und Quellstand für die spätere Abnahme festhalten. Lege das Projekt zunächst ohne ZIP an. Gib dann alle drei Angaben aus dem Buildnachweis gemeinsam an:

@@ -11,7 +11,7 @@ import time
 import threading
 import urllib.parse
 import urllib.request
-from cli import read_project, parse_env, project_status, _SetupFormParser, _post_setup_step, _IPv4HTTPHandler, _IPv4HTTPSHandler
+from cli import read_project, parse_env, project_status, _SetupFormParser, _post_setup_step, _IPv4HTTPHandler, _IPv4HTTPSHandler, https_bind_address, is_ipv4_loopback
 
 TTL = 60
 
@@ -19,7 +19,7 @@ TTL = 60
 def local_origin(url: str) -> tuple[str, str, int]:
     parsed = urllib.parse.urlsplit(url)
     host = parsed.hostname or ''
-    if parsed.scheme not in {'http', 'https'} or not (host in {'localhost', '127.0.0.1'} or re.fullmatch(r'(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+localhost',host)) or parsed.username or parsed.password:
+    if parsed.scheme not in {'http', 'https'} or not (host == 'localhost' or is_ipv4_loopback(host) or re.fullmatch(r'(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+localhost',host)) or parsed.username or parsed.password:
         raise ValueError('ACP-Direktlogin ist nur für lokale Projektadressen verfügbar.')
     return parsed.scheme, host, parsed.port or (443 if parsed.scheme == 'https' else 80)
 
@@ -58,10 +58,15 @@ def authenticate(base: str, values: dict, user_agent: str) -> http.cookiejar.Coo
 
 def prepare(name: str, user_agent: str) -> dict:
     cfg, root, secret = read_project(name)
-    local_origin(cfg['url'])
+    scheme, host, port = local_origin(cfg['url'])
+    if is_ipv4_loopback(host) and host != '127.0.0.1':
+        if (scheme, host, port) != ('https', https_bind_address(cfg), cfg['https_port']):
+            raise ValueError('Die ACP-Adresse stimmt nicht mit der HTTPS-Bindung des Projekts überein.')
     status = project_status(name)
     if not status.get('site_ready') or not status.get('running'):
         raise ValueError('Starte zuerst die vollständig eingerichtete WoltLab-Installation.')
+    if status.get('port_mismatch'):
+        raise ValueError('Die veröffentlichte HTTPS-Adresse stimmt nicht mit der Projektkonfiguration überein.')
     if not user_agent or len(user_agent)>1024 or '\r' in user_agent or '\n' in user_agent:
         raise ValueError('Ungültige Browserkennung.')
     jar = authenticate(cfg['url'],parse_env(secret),user_agent)
