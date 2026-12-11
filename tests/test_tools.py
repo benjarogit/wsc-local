@@ -31,7 +31,7 @@ class DockerSetupFailureTests(unittest.TestCase):
                 success = subprocess.CompletedProcess([], 0, "started", "")
                 project = ({"name": "example", "browser_gate_token": "fixture"}, root, root / "secret")
                 def setup(name):
-                    return cli.action(name, "start", "up", "-d", "--wait")
+                    return cli._project_action(name, "start", "up", "-d", "--wait")
 
                 with patch.object(cli, "read_project", return_value=project), \
                         patch.object(cli, "ensure_fastcgi_request_metadata", return_value=False), \
