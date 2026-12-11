@@ -1,5 +1,15 @@
 # Änderungen / Changelog
 
+## Unveröffentlicht / Unreleased
+
+### Deutsch
+
+- CLI und Dashboard unterscheiden ausgeschöpfte Docker-Adresspools und überschneidende Subnetze von anderen Startfehlern. Das vollständige Docker-Protokoll bleibt verfügbar und die Einrichtung lässt sich mit demselben Projekt erneut starten.
+
+### English
+
+- The CLI and dashboard distinguish exhausted Docker address pools and overlapping subnets from other startup failures. The full Docker log remains available and setup can be retried on the same project.
+
 ## 1.2.7 – 2026-11-12
 
 ### Deutsch

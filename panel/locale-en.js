@@ -1,5 +1,7 @@
 // English dashboard copy. German source phrases are stable catalog keys.
 window.WorkbenchEnglish = {
+  "Docker hat im Standard-Adresspool keine freien Subnetze. Prüfe die Docker-Netze und versuche es danach mit demselben Projekt erneut.": "Docker has no free subnets in its default address pool. Check the Docker networks, then retry with the same project.",
+  "Das Docker-Subnetz überschneidet sich mit einem vorhandenen Netz. Prüfe die Adressbereiche und versuche es danach mit demselben Projekt erneut.": "The Docker subnet overlaps with an existing network. Check the address ranges, then retry with the same project.",
   "Du musst nichts weiter anklicken. Website und Admin-Zugang werden zum Schluss geprüft.": "No further clicks are needed. The website and admin login are verified at the end.",
   "Der Vorgang läuft auf deinem Gerät weiter. Nach Neuladen verbindet sich die Anzeige wieder mit ihm.": "The task continues on this device. Reloading reconnects the status display.",
   "Die Verbindung zur Workbench wurde unterbrochen. Lade die Seite neu, um den Projekt- und Vorgangsstatus zu prüfen.": "The connection to the Workbench was interrupted. Reload to check the project and task status.",
