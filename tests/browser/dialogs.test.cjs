@@ -47,6 +47,18 @@ async function fixture(options={}){
    const job=jobs.get(url.pathname.split('/').pop());job.polls++;const done=job.polls>=2;
    if(done&&job.action==='remove')removed=true;if(done&&job.action==='recovery_install')recovery=true;if(done&&job.action==='recovery_remove')recovery=false;
    data={name:'e2e-project',action:job.action,state:done?'done':'running',stage:'Sicherung und Werkzeug werden vorbereitet',output:'Sicherung: /isolated/snapshot\nhttps://manual.woltlab.com/de/',error:'',result:job.action==='acp_login'?{url:'https://e2e-project.localhost:8081/wsc-local-acp-test.php',token:'one-use-token'}:{completed:true}};if(done&&job.action==='host_install')options.missingHost=false;if(options.failAcp&&job.action==='acp_login'){data.state='failed';data.error='Admin password changed';}
+   if(done&&options.failSnapshotRestart&&job.action==='snapshot'){
+    data.state='failed';
+    data.error=[
+     'Snapshot ohne Copy-on-Write (geschätzt): 1.0 MiB. Am Ziel frei: 10.0 MiB.',
+     'Fehler: Sicherung erstellt: /isolated/snapshot',
+     'Der vorherige Projektzustand konnte nicht wiederhergestellt werden.',
+     'Ein lokaler Projektport ist belegt. Projekte mit HTTPS auf Port 443 behalten ihre Portzuordnung.',
+     'runtime.log: /isolated/runtime.log',
+     '',
+     'bind: address already in use',
+    ].join('\n');
+   }
   }else if(url.pathname.endsWith('/recovery'))data={url:'https://e2e-project.localhost:8081/wsc-recovery.php',directory:'/isolated/project/site'};
   else if(url.pathname.endsWith('/credentials'))data={admin:{username:options.username||'admin',email:'admin@example.test',password:options.password||'test-password'},database:{host:'database',name:'woltlab',username:'wsc',password:'test-db-password'}};
   else if(url.pathname.endsWith('/installed'))data={ready:true,reason:'',packages:[{identifier:'com.woltlab.wcf',name:'WoltLab Suite Core',version:'6.2.8',author:'WoltLab GmbH',application:true}],styles:[{identifier:'com.woltlab.wcf.style',name:'Core Stil',version:'6.0.0',author:'',default:true,disabled:false},{identifier:'com.example.meer',name:'Meer',version:'1.0.0',author:'',default:false,disabled:false}]};
@@ -57,6 +69,30 @@ async function fixture(options={}){
  return {context,page,card,calls,errors};
 }
 async function completed(page){await page.waitForFunction(()=>!document.querySelector('#operation-result').hidden);assert.equal(await page.locator('#operation-result').evaluate(e=>e.classList.contains('error')),false);await page.waitForFunction(()=>document.querySelector('#operation-status').hidden);}
+
+for(const language of ['de','en'])test(`verified snapshot and failed restart are both visible in ${language}`,async()=>{
+ const {context,page,card,calls,errors}=await fixture({failSnapshotRestart:true});
+ try{
+  if(language==='en'){
+   await page.locator('#language-toggle').click();
+   await page.waitForFunction(()=>document.documentElement.lang==='en');
+  }
+  await card.locator('[data-tab=backups]').click();
+  await card.locator('[data-action=snapshot]').click();
+  await page.locator('#action-accept').click();
+  const result=page.locator('#operation-result.error');
+  await result.waitFor({state:'visible'});
+  const message=await page.locator('#output').textContent();
+  assert.ok(message.includes(language==='en'?'Backup created: /isolated/snapshot':'Sicherung erstellt: /isolated/snapshot'));
+  assert.ok(message.includes(language==='en'?'The previous project state could not be restored.':'Der vorherige Projektzustand konnte nicht wiederhergestellt werden.'));
+  assert.ok(message.includes(language==='en'?'Free space at destination: 10.0 MiB.':'Am Ziel frei: 10.0 MiB.'));
+  assert.ok(message.includes(language==='en'?'Projects using HTTPS on port 443 keep their port assignment.':'Projekte mit HTTPS auf Port 443 behalten ihre Portzuordnung.'));
+  assert.match(message,/runtime.log: \/isolated\/runtime.log/);
+  assert.match(message,/bind: address already in use/);
+  assert.equal(calls.filter(item=>item.action==='snapshot').length,1);
+  assert.deepEqual(errors,[]);
+ }finally{await context.close();}
+});
 
 test('contextual help, keyboard dismissal, and theme icons persist',async()=>{const {context,page,errors}=await fixture();await page.locator('[data-info=recovery]').click();await page.locator('#action-dialog').waitFor({state:'visible'});assert.match(await page.locator('#action-heading').innerText(),/Recovery/);await page.keyboard.press('Escape');assert.equal(await page.locator('[data-info=recovery]').evaluate(e=>e===document.activeElement),true);assert.equal(await page.locator('.theme-switch select, .header-controls [data-info=theme]').count(),0);assert.equal(await page.locator('.theme-switch button').count(),3);await page.locator('[data-color-mode=dark]').click();assert.equal(await page.locator('[data-color-mode=dark]').getAttribute('aria-pressed'),'true');assert.equal(await page.locator('html').getAttribute('data-theme'),'dark');await page.reload({waitUntil:'networkidle'});assert.equal(await page.locator('[data-color-mode=dark]').getAttribute('aria-pressed'),'true');await page.locator('[data-color-mode=system]').click();await page.emulateMedia({colorScheme:'light'});await page.waitForFunction(()=>document.documentElement.dataset.theme==='light');assert.equal(await page.locator('html').getAttribute('data-theme'),'light');await page.emulateMedia({colorScheme:'dark'});await page.waitForFunction(()=>document.documentElement.dataset.theme==='dark');assert.equal(await page.locator('html').getAttribute('data-theme'),'dark');await page.locator('[data-color-mode=light]').focus();await page.keyboard.press('Enter');assert.equal(await page.locator('html').getAttribute('data-theme'),'light');await page.setViewportSize({width:390,height:844});await page.waitForFunction(()=>document.documentElement.scrollWidth<=innerWidth);assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);assert.deepEqual(errors,[]);await context.close();});
 
