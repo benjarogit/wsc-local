@@ -41,12 +41,28 @@ async function fixture(options={}){
   }else if(url.pathname==='/api/workbench'){
    const body=req.postDataJSON();calls.push(body);
    if(body.action==='uploads_preview')data={ok:true,output:'upload_max_filesize = 256M\npost_max_size = 320M'};
-   else{const id=String(jobs.size+1).padStart(32,'0');jobs.set(id,{action:body.action,polls:0});if(options.dropResponse){options.dropResponse=false;return route.abort('connectionaborted');}data={job_id:id,name:body.name,action:body.action};status=202;}
+   else{const id=String(jobs.size+1).padStart(32,'0');const error=body.action==='install'&&![...jobs.values()].some(job=>job.action==='install')?options.firstInstallError:undefined;jobs.set(id,{action:body.action,polls:0,error});if(options.dropResponse){options.dropResponse=false;return route.abort('connectionaborted');}data={job_id:id,name:body.name,action:body.action};status=202;}
   }else if(url.pathname==='/api/jobs')data={items:[...jobs.entries()].map(([job_id,job])=>({job_id,action:job.action,name:'e2e-project',state:job.polls>=2?'done':'running'}))};
   else if(url.pathname.startsWith('/api/jobs/')){
    const job=jobs.get(url.pathname.split('/').pop());job.polls++;const done=job.polls>=2;
    if(done&&job.action==='remove')removed=true;if(done&&job.action==='recovery_install')recovery=true;if(done&&job.action==='recovery_remove')recovery=false;
    data={name:'e2e-project',action:job.action,state:done?'done':'running',stage:'Sicherung und Werkzeug werden vorbereitet',output:'Sicherung: /isolated/snapshot\nhttps://manual.woltlab.com/de/',error:'',result:job.action==='acp_login'?{url:'https://e2e-project.localhost:8081/wsc-local-acp-test.php',token:'one-use-token'}:{completed:true}};if(done&&job.action==='host_install')options.missingHost=false;if(options.failAcp&&job.action==='acp_login'){data.state='failed';data.error='Admin password changed';}
+   if(done&&job.error){data.state='failed';data.error=job.error;}
+   if(done&&options.failSnapshotRestart&&job.action==='snapshot'){
+    const networkFailure=options.failSnapshotRestart==='network';
+    data.state='failed';
+    data.error=[
+     'Snapshot ohne Copy-on-Write (geschätzt): 1.0 MiB. Am Ziel frei: 10.0 MiB.',
+     'Fehler: Sicherung erstellt: /isolated/snapshot',
+     'Der vorherige Projektzustand konnte nicht wiederhergestellt werden.',
+     networkFailure
+      ? 'Docker hat im Standard-Adresspool keine freien Subnetze. Prüfe die Docker-Netze und versuche es danach mit demselben Projekt erneut.'
+      : 'Ein lokaler Projektport ist belegt. Projekte mit HTTPS auf Port 443 behalten ihre Portzuordnung.',
+     'runtime.log: /isolated/runtime.log',
+     '',
+     networkFailure?'all predefined address pools have been fully subnetted':'bind: address already in use',
+    ].join('\n');
+   }
   }else if(url.pathname.endsWith('/recovery'))data={url:'https://e2e-project.localhost:8081/wsc-recovery.php',directory:'/isolated/project/site'};
   else if(url.pathname.endsWith('/credentials'))data={admin:{username:options.username||'admin',email:'admin@example.test',password:options.password||'test-password'},database:{host:'database',name:'woltlab',username:'wsc',password:'test-db-password'}};
   else if(url.pathname.endsWith('/installed'))data={ready:true,reason:'',packages:[{identifier:'com.woltlab.wcf',name:'WoltLab Suite Core',version:'6.2.8',author:'WoltLab GmbH',application:true}],styles:[{identifier:'com.woltlab.wcf.style',name:'Core Stil',version:'6.0.0',author:'',default:true,disabled:false},{identifier:'com.example.meer',name:'Meer',version:'1.0.0',author:'',default:false,disabled:false}]};
@@ -57,6 +73,35 @@ async function fixture(options={}){
  return {context,page,card,calls,errors};
 }
 async function completed(page){await page.waitForFunction(()=>!document.querySelector('#operation-result').hidden);assert.equal(await page.locator('#operation-result').evaluate(e=>e.classList.contains('error')),false);await page.waitForFunction(()=>document.querySelector('#operation-status').hidden);}
+
+for(const [language,failure] of [['de','port'],['en','port'],['en','network']])test(`verified snapshot and failed ${failure} restart are both visible in ${language}`,async()=>{
+ const {context,page,card,calls,errors}=await fixture({failSnapshotRestart:failure});
+ try{
+  if(language==='en'){
+   await page.locator('#language-toggle').click();
+   await page.waitForFunction(()=>document.documentElement.lang==='en');
+  }
+  await card.locator('[data-tab=backups]').click();
+  await card.locator('[data-action=snapshot]').click();
+  await page.locator('#action-accept').click();
+  const result=page.locator('#operation-result.error');
+  await result.waitFor({state:'visible'});
+  const message=await page.locator('#output').textContent();
+  assert.ok(message.includes(language==='en'?'Backup created: /isolated/snapshot':'Sicherung erstellt: /isolated/snapshot'));
+  assert.ok(message.includes(language==='en'?'The previous project state could not be restored.':'Der vorherige Projektzustand konnte nicht wiederhergestellt werden.'));
+  assert.ok(message.includes(language==='en'?'Free space at destination: 10.0 MiB.':'Am Ziel frei: 10.0 MiB.'));
+  assert.match(message,/runtime.log: \/isolated\/runtime.log/);
+  if(failure==='network'){
+   assert.match(message,/Docker has no free subnets in its default address pool/);
+   assert.match(message,/all predefined address pools have been fully subnetted/);
+  }else{
+   assert.ok(message.includes(language==='en'?'Projects using HTTPS on port 443 keep their port assignment.':'Projekte mit HTTPS auf Port 443 behalten ihre Portzuordnung.'));
+   assert.match(message,/bind: address already in use/);
+  }
+  assert.equal(calls.filter(item=>item.action==='snapshot').length,1);
+  assert.deepEqual(errors,[]);
+ }finally{await context.close();}
+});
 
 test('contextual help, keyboard dismissal, and theme icons persist',async()=>{const {context,page,errors}=await fixture();await page.locator('[data-info=recovery]').click();await page.locator('#action-dialog').waitFor({state:'visible'});assert.match(await page.locator('#action-heading').innerText(),/Recovery/);await page.keyboard.press('Escape');assert.equal(await page.locator('[data-info=recovery]').evaluate(e=>e===document.activeElement),true);assert.equal(await page.locator('.theme-switch select, .header-controls [data-info=theme]').count(),0);assert.equal(await page.locator('.theme-switch button').count(),3);await page.locator('[data-color-mode=dark]').click();assert.equal(await page.locator('[data-color-mode=dark]').getAttribute('aria-pressed'),'true');assert.equal(await page.locator('html').getAttribute('data-theme'),'dark');await page.reload({waitUntil:'networkidle'});assert.equal(await page.locator('[data-color-mode=dark]').getAttribute('aria-pressed'),'true');await page.locator('[data-color-mode=system]').click();await page.emulateMedia({colorScheme:'light'});await page.waitForFunction(()=>document.documentElement.dataset.theme==='light');assert.equal(await page.locator('html').getAttribute('data-theme'),'light');await page.emulateMedia({colorScheme:'dark'});await page.waitForFunction(()=>document.documentElement.dataset.theme==='dark');assert.equal(await page.locator('html').getAttribute('data-theme'),'dark');await page.locator('[data-color-mode=light]').focus();await page.keyboard.press('Enter');assert.equal(await page.locator('html').getAttribute('data-theme'),'light');await page.setViewportSize({width:390,height:844});await page.waitForFunction(()=>document.documentElement.scrollWidth<=innerWidth);assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);assert.deepEqual(errors,[]);await context.close();});
 
@@ -97,6 +142,42 @@ test('failed ACP login explains the normal manual fallback',async()=>{const {con
 test('missing prerequisites require preview before launching the terminal',async()=>{const {context,page,calls,errors}=await fixture({missingHost:true});await page.locator('.app-nav [data-view=system]').click();await page.locator('[data-action=host_install]').click();assert.match(await page.locator('#action-content').innerText(),/Install packages/);await page.locator('#action-cancel').click();assert.equal(calls.length,0);await page.locator('[data-action=host_install]').click();await page.locator('#action-accept').click();await completed(page);assert.equal(calls[0].action,'host_install');assert.equal(await page.locator('[data-action=host_install]').count(),0);assert.deepEqual(errors,[]);await context.close();});
 
 for(const language of ['de','en'])test(`automatic installation passes the selected ${language} dashboard language`,async()=>{const {context,page,card,calls,errors}=await fixture({prepared:true,browserLocale:'en-US'});if(language==='en'){await page.locator('#language-toggle').click();await page.waitForFunction(()=>document.documentElement.lang==='en');await page.waitForLoadState('networkidle');}await card.locator('[data-tab=credentials]').click();await card.locator('[data-action=install]').click();await page.locator('#operation-status').waitFor({state:'visible'});if(language==='en'){await page.locator('#language-toggle').click();await page.waitForFunction(()=>document.documentElement.lang==='de');await page.waitForLoadState('networkidle');}await completed(page);const install=calls.find(call=>call.action==='install');assert.ok(install);assert.equal(install.language,language);assert.equal(calls.filter(call=>call.action==='install').length,1);assert.deepEqual(errors,[]);await context.close();});
+
+const networkFailures = [
+ {name: 'exhausted pool', raw: 'all predefined address pools have been fully subnetted',
+  german: 'Docker hat im Standard-Adresspool keine freien Subnetze. Prüfe die Docker-Netze und versuche es danach mit demselben Projekt erneut.',
+  english: 'Docker has no free subnets in its default address pool. Check the Docker networks, then retry with the same project.'},
+ {name: 'overlapping subnet', raw: 'Pool overlaps with other one on this address space',
+  german: 'Das Docker-Subnetz überschneidet sich mit einem vorhandenen Netz. Prüfe die Adressbereiche und versuche es danach mit demselben Projekt erneut.',
+  english: 'The Docker subnet overlaps with an existing network. Check the address ranges, then retry with the same project.'},
+];
+for (const [language, failure] of [['de', networkFailures[0]], ['en', networkFailures[0]], ['en', networkFailures[1]]]) {
+ test(`Docker ${failure.name} remains retryable in ${language}`, async () => {
+  const details = 'runtime.log: /isolated/logs/runtime.log\n' + failure.raw;
+  const firstInstallError = 'Fehler: ' + failure.german + '\n' + details;
+  const {context, page, card, calls, errors} = await fixture({prepared: true, firstInstallError});
+  try {
+   if (language === 'en') {
+    await page.locator('#language-toggle').click();
+    await page.waitForFunction(() => document.documentElement.lang === 'en');
+   }
+   await card.locator('[data-tab=credentials]').click();
+   const install = card.locator('[data-action=install]');
+   await install.click();
+   const result = page.locator('#operation-result.error');
+   await result.waitFor();
+   const message = await result.textContent();
+   const expected = language === 'en' ? 'Error: ' + failure.english : 'Fehler: ' + failure.german;
+   assert.equal(message, expected + '\n' + details);
+   await install.click();
+   await completed(page);
+   assert.deepEqual(calls.filter(call => call.action === 'install').map(call => call.name), ['e2e-project', 'e2e-project']);
+   assert.deepEqual(errors, []);
+  } finally {
+   await context.close();
+  }
+ });
+}
 
  test('update notice opens preview; cancel is harmless; restart reconnects without an old job',async()=>{const {context,page,calls,errors}=await fixture({updatesAvailable:true});await page.locator('#update-notice').waitFor({state:'visible'});await page.locator('#update-notice [data-view=updates]').click();await page.locator('#updates-install').click();await page.locator('#action-dialog').waitFor({state:'visible'});assert.match(await page.locator('#action-description').innerText(),/Prüfsummenkontrolle/);await page.locator('#action-cancel').click();assert.equal(calls.length,0);await page.locator('#updates-install').click();await page.locator('#action-accept').click();await page.waitForFunction(()=>location.search.includes('ui=updated-build'),{},{timeout:20000});await page.waitForFunction(()=>document.querySelector('#operation-result').textContent.includes('1.2.1'));assert.equal(calls.filter(call=>call.action==='self_update').length,1);assert.equal(calls[0].confirm,true);assert.equal(await page.locator('#update-notice').isVisible(),false);assert.deepEqual(errors,[]);await context.close();});
  test('local code changes offer manual instructions instead of overwrite',async()=>{const {context,page,calls,errors}=await fixture({updatesAvailable:true,updatesBlocked:true});await page.locator('.app-nav [data-view=updates]').click();await page.locator('#updates-status').waitFor();assert.equal(await page.locator('#updates-install').isDisabled(),true);assert.match(await page.locator('#updates-status').innerText(),/Codeänderungen/);await page.locator('#updates-guide').click();assert.match(await page.locator('#action-content').innerText(),/sichern oder committen/);assert.equal(calls.length,0);assert.deepEqual(errors,[]);await context.close();});

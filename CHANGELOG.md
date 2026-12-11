@@ -1,5 +1,17 @@
 # Änderungen / Changelog
 
+## Unveröffentlicht / Unreleased
+
+### Deutsch
+
+- CLI und Dashboard unterscheiden ausgeschöpfte Docker-Adresspools und überschneidende Subnetze von anderen Startfehlern. Das vollständige Docker-Protokoll bleibt verfügbar und die Einrichtung lässt sich mit demselben Projekt erneut starten.
+- Meldet Docker beim Wiederholen eines Portstarts einen Netzwerkfehler, bleiben die ursprünglichen Porteinstellungen erhalten. Nach einer fertigen Sicherung werden ihr Speicherort und ein fehlgeschlagener Wiederanlauf gemeinsam angezeigt.
+
+### English
+
+- The CLI and dashboard distinguish exhausted Docker address pools and overlapping subnets from other startup failures. The full Docker log remains available and setup can be retried on the same project.
+- A network failure during a port retry preserves the original port settings. If a restart fails after a backup completes, Workbench reports both the backup location and the restart error.
+
 ## 1.2.7 – 2026-11-12
 
 ### Deutsch

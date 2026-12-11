@@ -12,6 +12,11 @@
     const original=match[2];
     let translated=english[original];
     if(translated===undefined){
+      // Keep local paths and raw diagnostic details exactly as returned by the CLI.
+      const diagnostic=original.match(/^(Fehler: )?([^\n]+)\n/);
+      if(diagnostic&&english[diagnostic[2]]!==undefined){
+        translated=(diagnostic[1]?'Error: ':'')+english[diagnostic[2]]+'\n'+original.slice(diagnostic[0].length);
+      }
       if(original.startsWith('GitHub ist derzeit nicht erreichbar (HTTP '))translated=original.replace('GitHub ist derzeit nicht erreichbar (HTTP ','GitHub is currently unavailable (HTTP ').replace('). Prüfe die Verbindung oder versuche es später erneut.','). Check your connection or try again later.');
       else if(original.startsWith('Kein Systemterminal verfügbar. Starte im Terminal: '))translated='No system terminal is available. Run in a terminal: '+original.slice('Kein Systemterminal verfügbar. Starte im Terminal: '.length);
       else if(original.startsWith('Das Systemterminal konnte nicht geöffnet werden. Starte: '))translated='The system terminal could not be opened. Run: '+original.slice('Das Systemterminal konnte nicht geöffnet werden. Starte: '.length);
@@ -20,6 +25,18 @@
       else if(original.startsWith('Installationsschritt: '))translated='Installation step: '+text(original.slice(21));
       else if(original.startsWith('WoltLab-Core installieren ('))translated=original.replace('WoltLab-Core installieren','Installing WoltLab Core');
       else if(original.startsWith('lokale Browser-/HTTPS-Prüfung ('))translated=original.replace('lokale Browser-/HTTPS-Prüfung','Local browser/HTTPS check');
+      else if(original.includes('\nDer vorherige Projektzustand konnte nicht wiederhergestellt werden.\n')){
+        const status='\nDer vorherige Projektzustand konnte nicht wiederhergestellt werden.\n';
+        const boundary=original.indexOf(status);
+        const backup=original.slice(0,boundary)
+          .replace(/^Snapshot ohne Copy-on-Write \(geschätzt\): (.+?)\. Am Ziel frei: (.+?)\./m,'Estimated snapshot size without copy-on-write: $1. Free space at destination: $2.')
+          .replace(/^Snapshot-Speicherschätzung nicht verfügbar\.$/m,'Snapshot size estimate unavailable.')
+          .replace(/(^|\n)(Fehler: )?Sicherung erstellt: /,'$1Backup created: ');
+        translated=backup+'\nThe previous project state could not be restored.\n'+text(original.slice(boundary+status.length));
+      }
+      else if(/^(Fehler: )?Ein lokaler Projektport ist belegt\. Projekte mit HTTPS auf Port 443 behalten ihre Portzuordnung\.\n/.test(original))
+        translated=original.replace(/^(Fehler: )?Ein lokaler Projektport ist belegt\. Projekte mit HTTPS auf Port 443 behalten ihre Portzuordnung\.\n/,
+          'A local project port is in use. Projects using HTTPS on port 443 keep their port assignment.\n');
       if(/^(\{\d+\}) kopieren$/.test(original))translated=original.replace(/^(\{\d+\}) kopieren$/,'Copy $1');
       if(/^(\{\d+\}) verwalten$/.test(original))translated=original.replace(/^(\{\d+\}) verwalten$/,'Manage $1');
       const prefix=original.match(/^(\{\d+\})+(.*)$/s);

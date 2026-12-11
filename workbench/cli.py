@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import http.cookiejar
 import hashlib
 import html
@@ -1511,6 +1512,15 @@ def buffer_pool_system_check() -> dict[str, str]:
     return {"id": "buffer-pool", "label": label, "status": "ready", "detail": "Alle Projekte nutzen mehr als 128 MiB. WoltLab bewertet das als empfohlen.", "help": ""}
 
 
+def docker_network_hint(output: str) -> str:
+    diagnostic = output.casefold()
+    if "all predefined address pools have been fully subnetted" in diagnostic:
+        return "Docker hat im Standard-Adresspool keine freien Subnetze. Prüfe die Docker-Netze und versuche es danach mit demselben Projekt erneut."
+    if "pool overlaps with other one on this address space" in diagnostic:
+        return "Das Docker-Subnetz überschneidet sich mit einem vorhandenen Netz. Prüfe die Adressbereiche und versuche es danach mit demselben Projekt erneut."
+    return ""
+
+
 def action(name: str, command: str, *args: str) -> str:
     if command == "start":
         _, root, _ = read_project(name)
@@ -1520,9 +1530,12 @@ def action(name: str, command: str, *args: str) -> str:
 
 
 def _project_action(name: str, command: str, *args: str) -> str:
-    if args[:2] == ("up", "-d"):
+    starting = args[:2] == ("up", "-d")
+    fixed_https_port = False
+    if starting:
         cfg, root, _ = read_project(name)
         require_finished_core_zip_import(root)
+        fixed_https_port = cfg.get("https_port") == STANDARD_HTTPS_PORT
         if not cfg.get("browser_gate_token"):
             cfg["browser_gate_token"] = os.urandom(16).hex()
             (root / "wsc-local.json").write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -1535,16 +1548,24 @@ def _project_action(name: str, command: str, *args: str) -> str:
             args = (*args, "--force-recreate", "web")
     result = compose(name, *args)
     output = (result.stdout + result.stderr).strip()
+    plain_output = re.sub(r"\x1b\[[0-9;]*m", "", output)
+    hint = docker_network_hint(plain_output) if result.returncode and starting else ""
     # Ports can become occupied between project creation and first start.
     # Recover automatically and keep the project's files and database intact.
-    if result.returncode and args[:2] == ("up", "-d") and re.search(r"address already in use|port is already allocated|bind: address", output, re.I):
+    port_conflict = (
+        result.returncode != 0
+        and starting
+        and re.search(r"address already in use|port is already allocated|bind: address", plain_output, re.I) is not None
+    )
+    if port_conflict and not fixed_https_port and not hint:
         cfg, root, secret = read_project(name)
-        if cfg["https_port"] == STANDARD_HTTPS_PORT:
-            raise RuntimeError("Ein lokaler Projektport ist belegt. Projekte mit HTTPS auf Port 443 behalten ihre Portzuordnung.\n\n" + output)
         stopped = compose(name, "down", "--remove-orphans")
         if stopped.returncode:
             raise RuntimeError("Der belegte Port wurde erkannt, aber Docker konnte die teilweise gestarteten Container nicht sauber anhalten. Bitte unter „Prüfen“ die Docker-Logs ansehen.\n\n" + (stopped.stderr or stopped.stdout).strip())
-        env = dict(line.split("=", 1) for line in secret.read_text(encoding="utf-8").splitlines() if "=" in line)
+        config_path = root / "wsc-local.json"
+        previous_config = config_path.read_bytes()
+        previous_environment = secret.read_text(encoding="utf-8")
+        env = dict(line.split("=", 1) for line in previous_environment.splitlines() if "=" in line)
         old_ports = {int(env[key]) for key in ("HTTP_PORT", "HTTPS_PORT", "MAIL_PORT") if key in env}
         tried = set(old_ports)
         last_output = output
@@ -1558,7 +1579,7 @@ def _project_action(name: str, command: str, *args: str) -> str:
             secret.chmod(0o600)
             cfg.update(http_port=candidate, https_port=candidate + 1, mail_port=candidate + 2)
             cfg["url"] = f"https://{cfg.get('domain', f'{name}.localhost')}:{candidate + 1}" if cfg.get("tls_enabled") else f"http://127.0.0.1:{candidate}"
-            (root / "wsc-local.json").write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            config_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
             # A failed bind can leave a Created container with the old port mapping.
             # Remove it explicitly, then force Compose to build a fresh container.
@@ -1569,18 +1590,33 @@ def _project_action(name: str, command: str, *args: str) -> str:
             last_output = (result.stdout + result.stderr).strip()
             if result.returncode == 0:
                 return f"Ein anderer Dienst hat den bisherigen Port belegt. Ich habe freie Ports eingerichtet und das Projekt gestartet.\nAdresse: {cfg['url']}\n{last_output}".strip()
+            last_plain_output = re.sub(r"\x1b\[[0-9;]*m", "", last_output)
+            hint = docker_network_hint(last_plain_output)
+            if hint:
+                # The network failure cannot be resolved by selecting another port.
+                secret.write_text(previous_environment, encoding="utf-8")
+                config_path.write_bytes(previous_config)
+                output += "\n" + last_output
+                plain_output += "\n" + last_plain_output
+                break
             if not re.search(r"address already in use|port is already allocated|bind: address", last_output, re.I):
                 break
             compose(name, "down", "--remove-orphans")
-        raise RuntimeError("Der bisherige Port war belegt. Ich habe die Container mit neuen Ports bis zu achtmal sauber neu erstellt, Docker konnte aber weiterhin keinen Port binden. Öffne „Prüfen“ und kontrolliere, ob Docker Desktop/Engine erreichbar ist.\n\n" + last_output)
+        if not hint:
+            raise RuntimeError("Der bisherige Port war belegt. Ich habe die Container mit neuen Ports bis zu achtmal sauber neu erstellt, Docker konnte aber weiterhin keinen Port binden. Öffne „Prüfen“ und kontrolliere, ob Docker Desktop/Engine erreichbar ist.\n\n" + last_output)
     if result.returncode:
         _, root, _ = read_project(name)
         log_dir = root / "logs"
         log_dir.mkdir(exist_ok=True)
-        (log_dir / "runtime.log").write_text(output, encoding="utf-8")
-        detail = re.sub(r"\x1b\[[0-9;]*m", "", output)[-2200:]
-        raise RuntimeError(f"Docker konnte den Vorgang „{command}“ nicht abschließen. Das vollständige Protokoll liegt unter {log_dir / 'runtime.log'}.\n{detail}")
-    if args[:2] == ("up", "-d"):
+        log_path = log_dir / "runtime.log"
+        log_path.write_text(output, encoding="utf-8")
+        if port_conflict and not hint:
+            hint = "Ein lokaler Projektport ist belegt. Projekte mit HTTPS auf Port 443 behalten ihre Portzuordnung."
+        detail = plain_output[-2200:]
+        if hint:
+            raise RuntimeError(f"{hint}\nruntime.log: {log_path}\n{detail}")
+        raise RuntimeError(f"Docker konnte den Vorgang „{command}“ nicht abschließen. Das vollständige Protokoll liegt unter {log_path}.\n{detail}")
+    if starting:
         _, root, _ = read_project(name)
         (root / "logs/runtime.log").unlink(missing_ok=True)
     return output or f"{command}: fertig"
@@ -2045,19 +2081,59 @@ def redact_export_database_config(site: Path) -> None:
     config.write_text(content, encoding="utf-8")
 
 
+def copy_snapshot_file(source: str | Path, destination: str | Path) -> str:
+    if sys.platform == "linux" and stat.S_ISREG(Path(source).stat().st_mode):
+        import fcntl
+
+        # Older supported Python releases do not expose the Linux FICLONE constant.
+        clone_request = getattr(fcntl, "FICLONE", 0x40049409)
+        with Path(source).open("rb") as original, Path(destination).open("xb") as copy:
+            try:
+                fcntl.ioctl(copy.fileno(), clone_request, original.fileno())
+            except OSError as error:
+                if error.errno not in {errno.EXDEV, errno.EINVAL, errno.ENOTTY, errno.EOPNOTSUPP, errno.ENOSYS}:
+                    raise
+            else:
+                shutil.copystat(source, destination)
+                return os.fspath(destination)
+    return os.fspath(shutil.copy2(source, destination))
+
+
+def snapshot_site_bytes(site: Path, ignore) -> int:
+    """Estimate the logical bytes of files that a full copy would include."""
+    total = 0
+    entries = list(site.iterdir())
+    excluded = set(ignore(os.fspath(site), [entry.name for entry in entries]))
+    for entry in entries:
+        if entry.name in excluded:
+            continue
+        info = entry.stat()
+        if stat.S_ISDIR(info.st_mode):
+            total += snapshot_site_bytes(entry, ignore)
+        else:
+            total += info.st_size
+    return total
+
+
 def snapshot(name: str, export: bool = False) -> Path:
     cfg, root, _ = read_project(name)
     status = project_status(name)
     if not status.get("files_available"):
         raise ValueError("WSC-Dateien fehlen. Für einen vollständigen Stand muss site/global.php vorhanden sein.")
     was_running = status["running"]
-    if was_running:
-        action(name, "stop", "stop", "--timeout", "60")
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     target = root / "exports" / f"{name}-{stamp}.tar.gz" if export else root / "snapshots" / f"{stamp}"
     target.parent.mkdir(parents=True, exist_ok=True)
+    ignore_site = shutil.ignore_patterns(
+        "wsc-local-check.html", "wsc-local-browser-check.php", "wsc-recovery.php",
+        "wsc-recovery-auth.php", "wsc-local-acp-*.php",
+    )
     work = Path(tempfile.mkdtemp(prefix="wsc-snapshot-"))
+    target_owned = False
+    backup_verified = False
     try:
+        if was_running:
+            action(name, "stop", "stop", "--timeout", "60")
         database = work / "database.sql"
         up = compose(name, "up", "-d", "--wait", "database")
         if up.returncode:
@@ -2070,10 +2146,12 @@ def snapshot(name: str, export: bool = False) -> Path:
         database.write_text(dump.stdout, encoding="utf-8")
         if export:
             export_site = work / "site"
-            shutil.copytree(root / "site", export_site, ignore=shutil.ignore_patterns("wsc-local-check.html", "wsc-local-browser-check.php", "wsc-recovery.php", "wsc-recovery-auth.php", "wsc-local-acp-*.php"))
+            shutil.copytree(root / "site", export_site, ignore=ignore_site)
             redact_export_database_config(export_site)
             manifest = {"schema": 1, "project": name, "created_at": datetime.now(timezone.utc).isoformat(), "files_sha256": tree_hash(export_site), "database_sha256": file_hash(database), "suite_version": cfg["suite_version"], "php_version": cfg["php_version"]}
             (work / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+            target.touch(exist_ok=False)
+            target_owned = True
             with tarfile.open(target, "w:gz") as archive:
                 archive.add(export_site, arcname="site")
                 archive.add(database, arcname="database.sql")
@@ -2109,24 +2187,42 @@ WoltLab-Handbuch (eigene Anleitung und Quellen):
                 raise RuntimeError("Server-Export ist leer oder unvollständig.")
         else:
             target.mkdir()
-            shutil.copytree(root / "site", target / "site", ignore=shutil.ignore_patterns("wsc-local-check.html", "wsc-local-browser-check.php", "wsc-recovery.php", "wsc-recovery-auth.php", "wsc-local-acp-*.php"))
+            target_owned = True
+            try:
+                full_copy_bytes = snapshot_site_bytes(root / "site", ignore_site) + database.stat().st_size
+                free_bytes = shutil.disk_usage(target).free
+            except OSError:
+                estimate = "Snapshot-Speicherschätzung nicht verfügbar."
+            else:
+                estimate = (f"Snapshot ohne Copy-on-Write (geschätzt): {full_copy_bytes / 1024**2:.1f} MiB. "
+                            f"Am Ziel frei: {free_bytes / 1024**2:.1f} MiB.")
+            print(estimate, file=sys.stderr, flush=True)
+            shutil.copytree(root / "site", target / "site", ignore=ignore_site, copy_function=copy_snapshot_file)
             shutil.copy2(database, target / "database.sql")
             meta = {"schema": 1, "project": name, "created_at": datetime.now(timezone.utc).isoformat(), "files_sha256": tree_hash(target / "site"), "database_sha256": file_hash(database), "suite_version": cfg["suite_version"], "php_version": cfg["php_version"]}
             (target / "manifest.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
             if file_hash(target / "database.sql") != meta["database_sha256"] or tree_hash(target / "site") != meta["files_sha256"]:
                 raise RuntimeError("Snapshot-Prüfsumme stimmt nicht; Snapshot wird verworfen.")
+        backup_verified = True
     except Exception:
-        if target.is_dir():
-            shutil.rmtree(target, ignore_errors=True)
-        elif target.exists():
-            target.unlink()
+        if target_owned:
+            if export:
+                target.unlink(missing_ok=True)
+            else:
+                shutil.rmtree(target, ignore_errors=True)
         raise
     finally:
         shutil.rmtree(work, ignore_errors=True)
-        if was_running:
-            action(name, "start", "up", "-d")
-        else:
-            action(name, "stop", "down")
+        try:
+            if was_running:
+                action(name, "start", "up", "-d")
+            else:
+                action(name, "stop", "down")
+        except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired) as exc:
+            status_error = f"Der vorherige Projektzustand konnte nicht wiederhergestellt werden.\n{exc}"
+            if backup_verified:
+                raise RuntimeError(f"Sicherung erstellt: {target}\n{status_error}") from exc
+            print(status_error, file=sys.stderr)
     return target
 
 
