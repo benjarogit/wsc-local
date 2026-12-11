@@ -112,7 +112,7 @@ You do not click through the WoltLab installer yourself. A spinner shows progres
 <details>
 <summary><strong>What setup actually does</strong></summary>
 
-1. **Prepare the project:** choose a name, Suite version, and source. Nginx/PHP-FPM with MariaDB is the default. Apache, matching PHP profiles, MySQL 8, and your own admin values are under the optional settings.
+1. **Prepare the project:** choose a name, Suite version, and source. Nginx/PHP-FPM with MariaDB is the default. Apache, matching PHP profiles, MySQL 8.0 or 8.4, and your own admin values are under the optional settings. For WoltLab 6.3, project creation supports MariaDB or MySQL 8.4. Existing MySQL 8.0 projects retain their profile when re-imported.
 2. **Check language and login:** choose DE or EN at the top. The suite uses that language during setup. Look at the generated admin account and change the name, email, or password if you want.
 3. **Set up:** the Workbench starts the environment, configures HTTPS, and finishes the WoltLab installation. It checks the website, assets, and a real administrator login. Then open the website, or sign in to the administration with **Open ACP**.
 
