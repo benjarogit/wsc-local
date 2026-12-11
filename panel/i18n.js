@@ -12,6 +12,11 @@
     const original=match[2];
     let translated=english[original];
     if(translated===undefined){
+      // Keep local paths and raw diagnostic details exactly as returned by the CLI.
+      const diagnostic=original.match(/^(Fehler: )?([^\n]+)\n/);
+      if(diagnostic&&english[diagnostic[2]]!==undefined){
+        translated=(diagnostic[1]?'Error: ':'')+english[diagnostic[2]]+'\n'+original.slice(diagnostic[0].length);
+      }
       if(original.startsWith('GitHub ist derzeit nicht erreichbar (HTTP '))translated=original.replace('GitHub ist derzeit nicht erreichbar (HTTP ','GitHub is currently unavailable (HTTP ').replace('). Prüfe die Verbindung oder versuche es später erneut.','). Check your connection or try again later.');
       else if(original.startsWith('Kein Systemterminal verfügbar. Starte im Terminal: '))translated='No system terminal is available. Run in a terminal: '+original.slice('Kein Systemterminal verfügbar. Starte im Terminal: '.length);
       else if(original.startsWith('Das Systemterminal konnte nicht geöffnet werden. Starte: '))translated='The system terminal could not be opened. Run: '+original.slice('Das Systemterminal konnte nicht geöffnet werden. Starte: '.length);

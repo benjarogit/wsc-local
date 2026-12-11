@@ -1310,9 +1310,20 @@ def action(name: str, command: str, *args: str) -> str:
         _, root, _ = read_project(name)
         log_dir = root / "logs"
         log_dir.mkdir(exist_ok=True)
-        (log_dir / "runtime.log").write_text(output, encoding="utf-8")
-        detail = re.sub(r"\x1b\[[0-9;]*m", "", output)[-2200:]
-        raise RuntimeError(f"Docker konnte den Vorgang „{command}“ nicht abschließen. Das vollständige Protokoll liegt unter {log_dir / 'runtime.log'}.\n{detail}")
+        log_path = log_dir / "runtime.log"
+        log_path.write_text(output, encoding="utf-8")
+        plain_output = re.sub(r"\x1b\[[0-9;]*m", "", output)
+        hint = ""
+        if args[:2] == ("up", "-d"):
+            diagnostic = plain_output.casefold()
+            if "all predefined address pools have been fully subnetted" in diagnostic:
+                hint = "Docker hat im Standard-Adresspool keine freien Subnetze. Prüfe die Docker-Netze und versuche es danach mit demselben Projekt erneut."
+            elif "pool overlaps with other one on this address space" in diagnostic:
+                hint = "Das Docker-Subnetz überschneidet sich mit einem vorhandenen Netz. Prüfe die Adressbereiche und versuche es danach mit demselben Projekt erneut."
+        detail = plain_output[-2200:]
+        if hint:
+            raise RuntimeError(f"{hint}\nruntime.log: {log_path}\n{detail}")
+        raise RuntimeError(f"Docker konnte den Vorgang „{command}“ nicht abschließen. Das vollständige Protokoll liegt unter {log_path}.\n{detail}")
     if args[:2] == ("up", "-d"):
         _, root, _ = read_project(name)
         (root / "logs/runtime.log").unlink(missing_ok=True)
