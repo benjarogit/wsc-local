@@ -100,6 +100,92 @@ class StandardHttpsTests(unittest.TestCase):
                     vhost = "apache.conf" if webserver == "apache" else "nginx.conf"
                     self.assertIn(cfg["domain"], (root / "config" / vhost).read_text())
 
+    def test_prepared_project_can_use_second_loopback_address(self):
+        _, main, main_env = self.create("main", "--standard-https", "--webserver", "apache")
+        _, fresh, env = self.create("fresh", "--webserver", "apache")
+        original = (main / "wsc-local.json").read_bytes(), main_env.read_bytes(), (main / "compose.yaml").read_bytes()
+        with patch.object(cli, "project_status", return_value={"running": False}):
+            cli.configure_standard_https("fresh", "127.0.0.2")
+            cfg, _, _ = cli.read_project("fresh")
+            self.assertEqual((443, "127.0.0.2"), (cfg["https_port"], cfg["https_bind_address"]))
+            self.assertEqual("443", cli.parse_env(env)["HTTPS_PORT"])
+            self.assertIn('"127.0.0.2:${HTTPS_PORT}:443"', (fresh / "compose.yaml").read_text())
+            cli.apply_local_port_compatibility(fresh, cfg)
+            self.assertNotIn("compatibility_patches", cfg)
+
+            self.create("collision")
+            with self.assertRaisesRegex(ValueError, "reserviert"):
+                cli.configure_standard_https("collision", "127.0.0.2")
+            with self.assertRaises(ValueError):
+                cli.configure_standard_https("collision", "192.0.2.1")
+            (fresh / "site/global.php").touch()
+            with self.assertRaisesRegex(ValueError, "vor der Einrichtung"):
+                cli.configure_standard_https("fresh", "127.0.0.3")
+        self.assertEqual(original, ((main / "wsc-local.json").read_bytes(), main_env.read_bytes(), (main / "compose.yaml").read_bytes()))
+
+    def test_installer_https_transport_dials_selected_loopback(self):
+        context = MagicMock()
+        with patch.object(cli.socket, "create_connection") as connect:
+            for origin, expected in (("127.0.0.2", "127.0.0.2"), ("main.localhost", "127.0.0.1")):
+                connection = cli._IPv4HTTPSConnection(origin, context=context)
+                connection.connect()
+                self.assertEqual((expected, 443), connect.call_args.args[0])
+                self.assertEqual(origin, context.wrap_socket.call_args.kwargs["server_hostname"])
+
+    def test_setup_requests_cannot_cross_between_loopback_projects(self):
+        target = "https://127.0.0.2"
+        opener = cli.urllib.request.build_opener(cli._SetupOriginHandler(target))
+        for url in ("https://127.0.0.1/acp/", "https://127.0.0.3/acp/", "http://127.0.0.2/acp/",
+                    "file:///tmp/fixture", "data:text/plain,fixture"):
+            with patch.object(cli.socket, "create_connection") as connect:
+                with self.assertRaisesRegex(RuntimeError, "außerhalb"):
+                    opener.open(cli.urllib.request.Request(url, data=b"fixture"))
+                connect.assert_not_called()
+        allowed = cli.urllib.request.Request(target + "/acp/")
+        self.assertIsNone(cli._SetupOriginHandler(target).default_open(allowed))
+
+    def test_binding_and_manual_start_cannot_run_together(self):
+        _, root, _ = self.create("lock-test")
+        with cli.project_write_lock(root / ".https-binding.lock", "occupied"):
+            with self.assertRaisesRegex(RuntimeError, "HTTPS-Bindung"):
+                cli.action("lock-test", "start", "up", "-d")
+            with self.assertRaisesRegex(RuntimeError, "HTTPS-Bindung"):
+                cli.configure_standard_https("lock-test", "127.0.0.2")
+
+    def test_binding_blocks_tls_changes_and_installation(self):
+        _, root, env = self.create("lock-setup")
+        config = root / "wsc-local.json"
+        compose = root / "compose.yaml"
+        previous = (config.read_bytes(), env.read_bytes(), compose.read_bytes())
+        with (cli.project_write_lock(root / ".https-binding.lock", "occupied"),
+              patch.object(cli.subprocess, "run", return_value=CompletedProcess([], 1, "", "fixture")) as mkcert,
+              patch.object(cli, "_prepare_woltlab_installation") as prepare):
+            for enable in (True, False):
+                with self.subTest(enable=enable), self.assertRaisesRegex(RuntimeError, "HTTPS-Bindung"):
+                    cli.local_tls("lock-setup", enable, confirmed=True)
+            with self.assertRaisesRegex(RuntimeError, "HTTPS-Bindung"):
+                cli.install_woltlab("lock-setup")
+            mkcert.assert_not_called()
+            prepare.assert_not_called()
+        self.assertEqual(previous, (config.read_bytes(), env.read_bytes(), compose.read_bytes()))
+
+    def test_failed_configuration_write_restores_previous_binding(self):
+        _, root, env = self.create("rollback")
+        config = root / "wsc-local.json"
+        compose = root / "compose.yaml"
+        previous = (config.read_bytes(), env.read_bytes(), compose.read_bytes())
+        real_write = Path.write_text
+
+        def fail_changed_compose(path, text, *args, **kwargs):
+            if path == compose and "127.0.0.2:" in text:
+                raise OSError("fixture disk write")
+            return real_write(path, text, *args, **kwargs)
+
+        with patch.object(cli, "project_status", return_value={"running": False}), patch.object(Path, "write_text", fail_changed_compose):
+            with self.assertRaisesRegex(OSError, "fixture disk write"):
+                cli.configure_standard_https("rollback", "127.0.0.2")
+        self.assertEqual(previous, (config.read_bytes(), env.read_bytes(), compose.read_bytes()))
+
     def test_installer_post_uses_selected_authority(self):
         for name, args in (("setup-standard", ["--standard-https"]), ("setup-high", [])):
             with self.subTest(name=name):
@@ -114,9 +200,9 @@ class StandardHttpsTests(unittest.TestCase):
                     b"{}", b'{"host_ok":true,"cookie_ok":true,"https_ok":true}', b'{"unlocked":true}',
                     b'<form><input type="hidden" name="step" value="showSystemRequirements"></form>',
                 ]
-                with patch.object(cli, "action"), patch.object(cli.urllib.request, "build_opener", return_value=opener), patch.object(cli, "_post_setup_step", side_effect=RuntimeError("fixture stop")) as post:
+                with patch.object(cli, "_project_action"), patch.object(cli.urllib.request, "build_opener", return_value=opener), patch.object(cli, "_post_setup_step", side_effect=RuntimeError("fixture stop")) as post:
                     with self.assertRaisesRegex(RuntimeError, "fixture stop"):
-                        cli._install_woltlab(name)
+                        cli.install_woltlab(name)
                 self.assertEqual(f"https://{authority}/install.php", post.call_args.args[1])
                 self.assertEqual(authority, post.call_args.kwargs["host_header"])
 

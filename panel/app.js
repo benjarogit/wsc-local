@@ -55,7 +55,7 @@
     try {
       const url = new URL(value, window.location.href);
       if (!['http:', 'https:'].includes(url.protocol)) return '#';
-      if (url.hostname === '127.0.0.1' || url.hostname === 'localhost' || url.hostname.endsWith('.localhost')) return url.href;
+      if (/^127(?:\.\d{1,3}){3}$/.test(url.hostname) || url.hostname === 'localhost' || url.hostname.endsWith('.localhost')) return url.href;
     } catch (_) { /* Invalid URLs are shown as unavailable. */ }
     return '#';
   };
