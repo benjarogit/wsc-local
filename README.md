@@ -218,7 +218,7 @@ Die Profile orientieren sich am [offiziellen WoltLab-Handbuch](https://manual.wo
 | Profil | Badge | Was du bekommst |
 |---|---|---|
 | WSC 6.2 | ![Standard](https://img.shields.io/badge/Standard-2da44e) | Core 6.2.8 automatisch, mit SHA-256-Prüfung, oder eigenes ZIP. PHP 8.4 und lokales HTTPS |
-| WSC 6.3 | ![inoffiziell](https://img.shields.io/badge/inoffiziell-bf8700) | Entwicklungsbuild aus [YoureCom/wsc-63-testbuilds](https://github.com/YoureCom/wsc-63-testbuilds), gebaut aus WoltLab/WCF. PHP 8.5 und HTTPS, für lokale Tests |
+| WSC 6.3 | ![inoffiziell](https://img.shields.io/badge/inoffiziell-bf8700) | Entwicklungsbuild aus [YoureCom/wsc-63-testbuilds](https://github.com/YoureCom/wsc-63-testbuilds), gebaut aus WoltLab/WCF. Das Profil setzt mindestens PHP 8.4.28 voraus. Im Dashboard stehen PHP 8.5 (Standard) und 8.6 für lokale Tests mit HTTPS zur Wahl. |
 | WSC 5.5, 6.0, 6.1 | ![eigenes ZIP](https://img.shields.io/badge/eigenes_ZIP-6e7781) | Ein passendes Installations-ZIP von dir. Die Profile sind als Legacy gekennzeichnet |
 
 Eigene ZIPs wählst du direkt im Dashboard aus, maximal 256 MiB und mit `install.php`. Lizenzpflichtige Anwendungen benötigen dein eigenes geeignetes Archiv und eine passende WoltLab-Lizenz. Der freie Core benötigt beim lokalen Setup keine Lizenzzugangsdaten.

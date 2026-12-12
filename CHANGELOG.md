@@ -1,5 +1,10 @@
 # Änderungen / Changelog
 
+## In Entwicklung / Unreleased
+
+- Das 6.3-Entwicklungsprofil lehnt PHP-Versionen unter 8.4.28 ab. Der Hinweis im Dashboard übernimmt die Mindestversion aus dem Profilkatalog.
+- The 6.3 development profile rejects PHP versions below 8.4.28. The dashboard reads the minimum version from the profile catalogue.
+
 ## 1.2.7 – 2026-11-12
 
 ### Deutsch

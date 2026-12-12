@@ -678,11 +678,12 @@
   }
   sourceMode.addEventListener('change', updateSource);
   suiteSelect.addEventListener('change', () => {
+    const minimum = catalog[suiteSelect.value]?.php_min;
     suiteHint.textContent = suiteSelect.value === '6.3'
-      ? t('Inoffizielle frühe Alpha: braucht PHP 8.4.23+ und HTTPS; nicht für produktive Daten.')
+      ? t('Inoffizieller Entwicklungsbuild für lokale Tests. HTTPS erforderlich.') + (minimum ? ' ' + t('PHP ab {version}.').replace('{version}', minimum) : '')
       : ['5.5', '6.0'].includes(suiteSelect.value) ? t('Legacy-Profil: eigenes ZIP erforderlich, kein regulärer Support.') : suiteSelect.value === '6.1' ? t('Eigenes Installations-ZIP erforderlich. Die passende PHP-Version wird automatisch gewählt.') : t('Passende PHP-Version, Datenbank und lokales HTTPS werden automatisch eingerichtet.');
     updateSource();
-    const choices=catalog[suiteSelect.value]?.php_choices || ({'5.5':['8.1'],'6.0':['8.3','8.2'],'6.1':['8.3','8.2'],'6.2':['8.4','8.3','8.2'],'6.3':['8.5']})[suiteSelect.value];
+    const choices=catalog[suiteSelect.value]?.php_choices || ({'5.5':['8.1'],'6.0':['8.3','8.2'],'6.1':['8.3','8.2'],'6.2':['8.4','8.3','8.2'],'6.3':['8.5','8.6']})[suiteSelect.value];
     document.getElementById('php-version').innerHTML=choices.map((php,index)=>H`<option value="${php}">PHP ${php}${index===0?' · empfohlen':''}</option>`).join('');
     const needsConsent=['5.5','6.0','6.3'].includes(suiteSelect.value);
     document.getElementById('version-consent').hidden=!needsConsent;document.getElementById('version-ack').required=needsConsent;document.getElementById('version-ack').checked=false;
