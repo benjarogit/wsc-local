@@ -1,5 +1,15 @@
 # Änderungen / Changelog
 
+## Unveröffentlicht / Unreleased
+
+### Deutsch
+
+- Die Shell-Hilfen lesen lange Prozesslisten vollständig und erkennen Fehler der aufrufenden Programme. Der ZIP-Import kopiert Verzeichnisse mit der portablen Option `cp -R`.
+
+### English
+
+- Shell helpers now consume long listings in full and preserve command failures. The ZIP installer uses portable `cp -R` for directories.
+
 ## 1.2.7 – 2026-11-12
 
 ### Deutsch
