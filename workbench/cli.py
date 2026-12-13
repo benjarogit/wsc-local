@@ -990,6 +990,9 @@ class _SetupOriginHandler(urllib.request.BaseHandler):
         target = urllib.parse.urlsplit(request.full_url)
         if (target.scheme, target.netloc.lower()) != self.origin:
             raise RuntimeError("Die WoltLab-Einrichtung hat ein Ziel außerhalb des gewählten Projekts angegeben.")
+        if request.get_method() == "POST":
+            # Sessionless forms in Suite 6.3 require the verified request origin.
+            request.add_unredirected_header("Origin", f"{self.origin[0]}://{self.origin[1]}")
 
 
 def write_install_state(root: Path, state: str, stage: str, error: str = "") -> None:

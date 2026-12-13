@@ -144,6 +144,21 @@ class StandardHttpsTests(unittest.TestCase):
         allowed = cli.urllib.request.Request(target + "/acp/")
         self.assertIsNone(cli._SetupOriginHandler(target).default_open(allowed))
 
+    def test_setup_post_reports_only_verified_project_origin(self):
+        for base in ("https://127.0.0.5", "https://example.localhost:8443", "http://localhost:8090"):
+            guard = cli._SetupOriginHandler(base + "/")
+            request = cli.urllib.request.Request(base + "/acp/index.php?login/", data=b"fixture")
+            guard.default_open(request)
+            self.assertEqual(request.get_header("Origin"), base)
+            self.assertNotIn("Origin", request.headers)  # Do not forward on redirects.
+            page = cli.urllib.request.Request(base + "/")
+            guard.default_open(page)
+            self.assertFalse(page.has_header("Origin"))
+            other = cli.urllib.request.Request("https://127.0.0.8/acp/", data=b"fixture")
+            with self.assertRaisesRegex(RuntimeError, "außerhalb"):
+                guard.default_open(other)
+            self.assertFalse(other.has_header("Origin"))
+
     def test_binding_and_manual_start_cannot_run_together(self):
         _, root, _ = self.create("lock-test")
         with cli.project_write_lock(root / ".https-binding.lock", "occupied"):
