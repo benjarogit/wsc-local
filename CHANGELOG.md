@@ -4,11 +4,11 @@
 
 ### Deutsch
 
-- Die automatische Einrichtung sendet bei Formularen die geprüfte Projektadresse als Origin. Damit erkennt die Suite 6.3 die erste ACP-Anmeldung auch ohne bestehende Sitzung.
+- Die automatische Einrichtung und der ACP-Direktlogin senden bei Formularen die geprüfte Projektadresse als Origin. Damit erkennt die Suite 6.3 die erste ACP-Anmeldung auch ohne bestehende Sitzung.
 
 ### English
 
-- Automatic setup now sends the verified project origin with form submissions so Suite 6.3 accepts the first ACP login without an existing session.
+- Automatic setup and direct ACP login now send the verified project origin with form submissions so Suite 6.3 accepts the first ACP login without an existing session.
 
 ## 1.2.7 – 2026-11-12
 

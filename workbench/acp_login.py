@@ -11,7 +11,7 @@ import time
 import threading
 import urllib.parse
 import urllib.request
-from cli import read_project, parse_env, project_status, _SetupFormParser, _post_setup_step, _IPv4HTTPHandler, _IPv4HTTPSHandler, https_bind_address, is_ipv4_loopback
+from cli import read_project, parse_env, project_status, _SetupOriginHandler, _SetupFormParser, _post_setup_step, _IPv4HTTPHandler, _IPv4HTTPSHandler, https_bind_address, is_ipv4_loopback
 
 TTL = 60
 
@@ -36,7 +36,7 @@ def authenticate(base: str, values: dict, user_agent: str) -> http.cookiejar.Coo
     origin = local_origin(base)
     jar = http.cookiejar.CookieJar()
     context = ssl._create_unverified_context()  # Only a verified local instance is allowed above.
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPCookieProcessor(jar), LocalRedirects(origin), _IPv4HTTPHandler(), _IPv4HTTPSHandler(context=context))
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPCookieProcessor(jar), LocalRedirects(origin), _SetupOriginHandler(base), _IPv4HTTPHandler(), _IPv4HTTPSHandler(context=context))
     url = base.rstrip('/') + '/acp/'
     with opener.open(urllib.request.Request(url, headers={'User-Agent': user_agent}), timeout=30) as response:
         page = response.read(4*1024*1024).decode('utf-8','replace');url=response.geturl()

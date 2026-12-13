@@ -1,5 +1,8 @@
 """Regression coverage for local login boundaries and OS terminal installers."""
 import http.cookiejar
+import io
+import urllib.response
+from email.message import Message
 import sys
 import tempfile
 import time
@@ -11,6 +14,24 @@ import acp_login
 import host_install
 
 class LoginTests(unittest.TestCase):
+    def test_acp_login_sends_origin_for_local_post_only(self):
+        for base in ("https://127.0.0.5", "https://example.localhost:8443"):
+            requests = []
+
+            def respond(handler, request):
+                requests.append(request)
+                content = b'<form action="/acp/"></form>' if len(requests) == 1 else b'User.init(1, "test")'
+                response = urllib.response.addinfourl(io.BytesIO(content), Message(), request.full_url, 200)
+                response.msg = "OK"
+                return response
+
+            with patch.object(acp_login._IPv4HTTPSHandler, "https_open", respond):
+                acp_login.authenticate(base, {}, "browser-agent")
+            self.assertEqual([r.get_method() for r in requests], ["GET", "POST"])
+            self.assertIsNone(requests[0].get_header("Origin"))
+            self.assertEqual(requests[1].get_header("Origin"), base)
+            self.assertEqual(requests[1].get_header("User-agent"), "browser-agent")
+
     def test_remote_origins_and_php_interpolation_are_rejected(self):
         for url in ('https://example.com', 'https://local.test', 'https://localhost.evil.test','https://user@localhost','file:///localhost','https://$bad.localhost','https://bad".localhost'):
             with self.subTest(url=url),self.assertRaises(ValueError): acp_login.local_origin(url)
