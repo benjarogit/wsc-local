@@ -20,6 +20,17 @@
       else if(original.startsWith('Installationsschritt: '))translated='Installation step: '+text(original.slice(21));
       else if(original.startsWith('WoltLab-Core installieren ('))translated=original.replace('WoltLab-Core installieren','Installing WoltLab Core');
       else if(original.startsWith('lokale Browser-/HTTPS-Prüfung ('))translated=original.replace('lokale Browser-/HTTPS-Prüfung','Local browser/HTTPS check');
+      else if(original.includes('\nDer vorherige Projektzustand konnte nicht wiederhergestellt werden.\n')||
+        /^(Fehler: )?Ein lokaler Projektport ist belegt\. Projekte mit HTTPS auf Port 443 behalten ihre Portzuordnung\.\n/.test(original)) {
+        translated=original
+          .replace(/^Snapshot ohne Copy-on-Write \(geschätzt\): (.+?)\. Am Ziel frei: (.+?)\./m,'Estimated snapshot size without copy-on-write: $1. Free space at destination: $2.')
+          .replace(/^Snapshot-Speicherschätzung nicht verfügbar\.$/m,'Snapshot size estimate unavailable.')
+          .replace(/(^|\n)(Fehler: )?Sicherung erstellt: /,(_match,line)=>line+'Backup created: ')
+          .replace('\nDer vorherige Projektzustand konnte nicht wiederhergestellt werden.\n',
+            '\nThe previous project state could not be restored.\n')
+          .replace(/(^|\n)(Fehler: )?Ein lokaler Projektport ist belegt\. Projekte mit HTTPS auf Port 443 behalten ihre Portzuordnung\.\n/,
+            '$1A local project port is in use. Projects using HTTPS on port 443 keep their port assignment.\n');
+      }
       if(/^(\{\d+\}) kopieren$/.test(original))translated=original.replace(/^(\{\d+\}) kopieren$/,'Copy $1');
       if(/^(\{\d+\}) verwalten$/.test(original))translated=original.replace(/^(\{\d+\}) verwalten$/,'Manage $1');
       const prefix=original.match(/^(\{\d+\})+(.*)$/s);
