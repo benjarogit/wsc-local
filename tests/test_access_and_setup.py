@@ -48,6 +48,28 @@ class LoginTests(unittest.TestCase):
         redirects=acp_login.LocalRedirects(('https','project.localhost',8081))
         with self.assertRaises(ValueError):redirects.redirect_request(None,None,302,'',{},'https://other.localhost:8081/acp/')
 
+    def test_mismatch_stops_login_before_credentials_are_read(self):
+        for url, mismatch in (
+            ('https://127.0.0.1', False),
+            ('https://project.localhost', False),
+            ('https://127.0.0.2:8443', False),
+            ('http://127.0.0.2:443', False),
+            ('https://127.0.0.2', True),
+        ):
+            config = {'url': url, 'https_bind_address': '127.0.0.2', 'https_port': 443}
+            status = {'running': True, 'site_ready': True, 'port_mismatch': mismatch}
+            with (
+                self.subTest(url=url),
+                patch.object(acp_login, 'read_project', return_value=(config, None, None)),
+                patch.object(acp_login, 'project_status', return_value=status),
+                patch.object(acp_login, 'parse_env') as read_secret,
+                patch.object(acp_login, 'authenticate') as login,
+            ):
+                with self.assertRaisesRegex(ValueError, 'HTTPS-Adresse' if mismatch else 'HTTPS-Bindung'):
+                    acp_login.prepare('project', 'browser-agent')
+                read_secret.assert_not_called()
+                login.assert_not_called()
+
     def test_bridge_uses_hash_and_expiry_without_admin_password(self):
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory);(root/'site').mkdir();secret=root/'secret';secret.write_text('WSC_ADMIN_PASSWORD=never-embed-this\n')

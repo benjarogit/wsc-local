@@ -59,9 +59,10 @@ def authenticate(base: str, values: dict, user_agent: str) -> http.cookiejar.Coo
 def prepare(name: str, user_agent: str) -> dict:
     cfg, root, secret = read_project(name)
     scheme, host, port = local_origin(cfg['url'])
-    if is_ipv4_loopback(host) and host != '127.0.0.1':
-        if (scheme, host, port) != ('https', https_bind_address(cfg), cfg['https_port']):
-            raise ValueError('Die ACP-Adresse stimmt nicht mit der HTTPS-Bindung des Projekts überein.')
+    binding = https_bind_address(cfg)
+    dedicated = binding != '127.0.0.1' or (is_ipv4_loopback(host) and host != '127.0.0.1')
+    if dedicated and (scheme, host, port) != ('https', binding, cfg.get('https_port')):
+        raise ValueError('Die ACP-Adresse stimmt nicht mit der HTTPS-Bindung des Projekts überein.')
     status = project_status(name)
     if not status.get('site_ready') or not status.get('running'):
         raise ValueError('Starte zuerst die vollständig eingerichtete WoltLab-Installation.')

@@ -463,6 +463,8 @@ window.WorkbenchEnglish = {
   "Bitte erlaube ein neues Browserfenster und versuche es erneut.": "Please allow a new browser window and try again.",
   "Das Anmeldefenster wurde geschlossen. Bitte erneut öffnen.": "The login window was closed. Please open it again.",
   "Die Administration wird mit deinem gespeicherten Adminzugang geöffnet.": "The administration opens using your saved administrator account.",
+  "Die ACP-Adresse stimmt nicht mit der HTTPS-Bindung des Projekts überein.": "The ACP address does not match the project's HTTPS binding.",
+  "Die veröffentlichte HTTPS-Adresse stimmt nicht mit der Projektkonfiguration überein.": "The published HTTPS address does not match the project configuration.",
   "ACP-Anmeldung nicht abgeschlossen": "ACP login not completed",
   "ACP manuell öffnen ↗": "Open ACP manually ↗",
   "Bitte klicke erneut auf „ACP öffnen“, um ein neues Anmeldefenster zu öffnen.": "Click “Open ACP” again to open a new login window.",
