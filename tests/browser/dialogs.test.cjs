@@ -17,7 +17,7 @@ async function fixture(options={}){
  page.on('pageerror',e=>errors.push(e.message));page.on('dialog',d=>{errors.push('Native browser dialog: '+d.type());d.dismiss();});
  await page.route('**/api/**',async route=>{
   const req=route.request(),url=new URL(req.url());let data={};let status=200;
-  if(url.pathname==='/api/instances')data={items:removed?[]:[{name:'e2e-project',suite:'6.3',php:'8.5',webserver:'nginx-php-fpm',database:'mariadb',url:options.projectUrl || 'https://e2e-project.localhost:8081',running:!options.prepared,site_ready:!options.prepared,files_available:!options.prepared,core_available:!!options.prepared,experimental:true,tls_enabled:true,recovery_enabled:recovery,installation:{state:options.prepared?'prepared':'ready'},services:[{name:'web',state:'running'},{name:'php',state:'running'},{name:'database',state:'running'}],code:options.code || {enabled:false,git_available:true,gh_available:true,gh_authenticated:false,signup_url:'https://github.com/signup',worktrees:[]}}]};
+  if(url.pathname==='/api/instances')data={items:removed?[]:[{name:'e2e-project',suite:'6.3',php:'8.5',webserver:'nginx-php-fpm',database:options.database,url:options.projectUrl || 'https://e2e-project.localhost:8081',running:!options.prepared,site_ready:!options.prepared,files_available:!options.prepared,core_available:!!options.prepared,experimental:true,tls_enabled:true,recovery_enabled:recovery,installation:{state:options.prepared?'prepared':'ready'},services:[{name:'web',state:'running'},{name:'php',state:'running'},{name:'database',state:'running'}],code:options.code || {enabled:false,git_available:true,gh_available:true,gh_authenticated:false,signup_url:'https://github.com/signup',worktrees:[]}}]};
   else if(url.pathname==='/api/system')data={ready:!options.missingHost,host:{label:options.hostLabel || 'Test Linux',architecture:'x64',kind:options.hostKind || 'linux'},checks:[],installation:{supported:true,steps:['Install packages'],command:'bash ./setup.sh --install-deps'}};
   else if(url.pathname==='/api/updates'){
    if(options.updatesOffline)return route.fulfill({status:503,contentType:'application/json',body:JSON.stringify({error:'GitHub offline',guide:{steps:['Download the release ZIP']}})});
@@ -112,6 +112,20 @@ for(const action of ['guide_domain','guide_directory','guide_migration','recover
  assert.equal(calls.filter(c=>c.action===action).length,1);assert.deepEqual(errors,[]);await context.close();});
 
 test('delete requires matching project name in the modal',async()=>{const {context,page,card,calls,errors}=await fixture();await card.locator('[data-action=remove]').click();await page.locator('#action-input').fill('wrong');await page.locator('#action-accept').click();assert.equal(await page.locator('#action-input-error').isVisible(),true);assert.equal(calls.length,0);await page.locator('#action-input').fill('e2e-project');await page.locator('#action-accept').click();await completed(page);await card.waitFor({state:'detached'});assert.equal(calls[0].action,'remove');assert.deepEqual(errors,[]);await context.close();});
+
+test('unknown database profiles never display as MariaDB',async()=>{
+ const {context,page,card,errors}=await fixture({database:'future'});
+ try {
+  await card.locator('[data-tab=services]').click();
+  assert.match(await card.locator('[data-panel=services]').innerText(),/Unbekanntes Datenbankprofil/);
+  assert.doesNotMatch(await card.innerText(),/MariaDB/);
+  await page.locator('#language-toggle').click();
+  await page.waitForFunction(()=>document.documentElement.lang==='en');
+  await card.locator('[data-tab=services]').click({timeout:3000});
+  assert.match(await card.locator('[data-panel=services]').innerText(),/Unknown database profile/);
+  assert.deepEqual(errors,[]);
+ }finally{await context.close();}
+});
 
 test('the 6.3 hint follows the catalogue minimum in both languages', async () => {
  const {context,page,errors}=await fixture({profiles:[{suite:'6.3',php_min:'8.4.31',php_choices:['8.5','8.6']}]});

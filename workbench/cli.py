@@ -2147,13 +2147,26 @@ def snapshot_site_bytes(site: Path, ignore) -> int:
     return total
 
 
+def backup_stack_running(status: dict[str, Any]) -> bool:
+    """Only stop and restart a stack whose current state can be reproduced."""
+    services = status.get("services", [])
+    active = {item["name"] for item in services if item["state"] == "running"}
+    expected = {"web", "database"}
+    if status.get("webserver") == "nginx-php-fpm":
+        expected.add("php")
+    transitional = any(item["state"] not in {"running", "exited", "created"} for item in services)
+    if transitional or (active and active != expected):
+        raise ValueError("Das Projekt läuft nur teilweise oder mit Zusatzdiensten. Stoppe den Mail-Testdienst und starte oder stoppe das Projekt vollständig.")
+    return status["running"]
+
+
 def snapshot(name: str, export: bool = False) -> Path:
     cfg, root, _ = read_project(name)
-    checked_database_profile(cfg)
+    profile = checked_database_profile(cfg)
     status = project_status(name)
     if not status.get("files_available"):
         raise ValueError("WSC-Dateien fehlen. Für einen vollständigen Stand muss site/global.php vorhanden sein.")
-    was_running = status["running"]
+    was_running = backup_stack_running(status)
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     target = root / "exports" / f"{name}-{stamp}.tar.gz" if export else root / "snapshots" / f"{stamp}"
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -2181,7 +2194,7 @@ def snapshot(name: str, export: bool = False) -> Path:
             export_site = work / "site"
             shutil.copytree(root / "site", export_site, ignore=ignore_site)
             redact_export_database_config(export_site)
-            manifest = {"schema": 1, "project": name, "created_at": datetime.now(timezone.utc).isoformat(), "files_sha256": tree_hash(export_site), "database_sha256": file_hash(database), "suite_version": cfg["suite_version"], "php_version": cfg["php_version"]}
+            manifest = {"schema": 1, "project": name, "created_at": datetime.now(timezone.utc).isoformat(), "files_sha256": tree_hash(export_site), "database_sha256": file_hash(database), "database": profile, "suite_version": cfg["suite_version"], "php_version": cfg["php_version"]}
             (work / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
             target.touch(exist_ok=False)
             target_owned = True
@@ -2232,7 +2245,7 @@ WoltLab-Handbuch (eigene Anleitung und Quellen):
             print(estimate, file=sys.stderr, flush=True)
             shutil.copytree(root / "site", target / "site", ignore=ignore_site, copy_function=copy_snapshot_file)
             shutil.copy2(database, target / "database.sql")
-            meta = {"schema": 1, "project": name, "created_at": datetime.now(timezone.utc).isoformat(), "files_sha256": tree_hash(target / "site"), "database_sha256": file_hash(database), "suite_version": cfg["suite_version"], "php_version": cfg["php_version"]}
+            meta = {"schema": 1, "project": name, "created_at": datetime.now(timezone.utc).isoformat(), "files_sha256": tree_hash(target / "site"), "database_sha256": file_hash(database), "database": profile, "suite_version": cfg["suite_version"], "php_version": cfg["php_version"]}
             (target / "manifest.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
             if file_hash(target / "database.sql") != meta["database_sha256"] or tree_hash(target / "site") != meta["files_sha256"]:
                 raise RuntimeError("Snapshot-Prüfsumme stimmt nicht; Snapshot wird verworfen.")
@@ -2250,7 +2263,7 @@ WoltLab-Handbuch (eigene Anleitung und Quellen):
             if was_running:
                 action(name, "start", "up", "-d")
             else:
-                action(name, "stop", "stop", "--timeout", "60")
+                action(name, "stop", "stop", "--timeout", "60", "database")
         except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired) as exc:
             status_error = f"Der vorherige Projektzustand konnte nicht wiederhergestellt werden.\n{exc}"
             if backup_verified:
@@ -2312,6 +2325,11 @@ def restore(name: str, archive: Path, yes: bool = False) -> str:
     if archive.is_dir():
         snap = archive
         manifest = json.loads((snap / "manifest.json").read_text(encoding="utf-8"))
+        # Older directory snapshots may omit these fields. Never ignore a declared mismatch.
+        if manifest.get("suite_version", cfg["suite_version"]) != cfg["suite_version"]:
+            raise ValueError("Snapshot und Zielprojekt verwenden unterschiedliche WSC-Hauptversionen.")
+        if "database" in manifest and manifest["database"] != checked_database_profile(cfg):
+            raise ValueError("Snapshot und Zielprojekt verwenden verschiedene Datenbankprofile.")
         if file_hash(snap / "database.sql") != manifest["database_sha256"] or tree_hash(snap / "site") != manifest["files_sha256"]:
             raise ValueError("Snapshot-Prüfung fehlgeschlagen; Dateien oder Dump sind verändert/unvollständig.")
         site = snap / "site"
@@ -2349,7 +2367,7 @@ def restore(name: str, archive: Path, yes: bool = False) -> str:
     staging = None
     try:
         sql_text = dump.read_text(encoding="utf-8")
-        was_running = project_status(name)["running"]
+        was_running = backup_stack_running(project_status(name))
         if (root / "site/global.php").is_file():
             safety_copy = snapshot(name)
             print(f"Sicherung vor Restore: {safety_copy}")

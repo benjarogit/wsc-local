@@ -262,7 +262,10 @@
     const setup = project.status_error ? project.status_error : busy ? project.installation?.stage || t('Umgebung wird vorbereitet …') : canInstall ? t('Nächster Schritt: Adminzugang prüfen und WoltLab automatisch einrichten.') : needsArchive ? t('Für dieses Projekt fehlt noch ein passendes WoltLab-Installationsarchiv.') : phase === 'failed' ? t('Die Einrichtung wurde unterbrochen. Unter „Werkzeuge“ findest du Diagnose und Protokoll.') : '';
     const badge = phase === 'failed' || project.status_error ? 'failed' : ready && project.running ? 'ready' : busy ? 'running' : '';
     const mailRunning = (project.services || []).some(s => s.name === 'mail' && s.state === 'running');
-    const databaseLabel = ({mysql8: 'MySQL 8.0', mysql84: 'MySQL 8.4'})[project.database] || 'MariaDB 10.11';
+    const databaseLabels = {mariadb:'MariaDB 10.11', mysql8:'MySQL 8.0', mysql84:'MySQL 8.4'};
+    const profile = project.database === undefined ? 'mariadb' : project.database;
+    const databaseLabel = typeof profile === 'string' && Object.hasOwn(databaseLabels,profile)
+      ? databaseLabels[profile] : t('Unbekanntes Datenbankprofil');
     const services = [ ['web', project.webserver === 'apache' ? 'Apache + PHP' : 'Nginx'], ...(project.webserver === 'apache' ? [] : [['php','PHP-FPM']]), ['database',databaseLabel], ['mail',t('Mail-Test (Mailpit)')] ];
     const serviceRows = services.map(([key,label]) => {
       const status = (project.services || []).find(s=>s.name===key);

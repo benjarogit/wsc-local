@@ -49,12 +49,36 @@ class RestoreNetworkTests(unittest.TestCase):
         self.status.return_value["running"] = False
         snapshot = cli.snapshot("qa")
         self.assertTrue((snapshot / "manifest.json").is_file())
-        self.assertEqual(self.action.call_args_list, [self.stop])
+        self.assertEqual(self.action.call_args_list, [call("qa", "stop", "stop", "--timeout", "60", "database")])
         self.assertEqual(self.compose.call_args_list[0], call("qa", "up", "-d", "--wait", "database"))
+
+    def test_partial_stack_is_left_alone(self):
+        for service in ("database", "web", "mail"):
+            self.status.return_value.update(running=service == "web", services=[{"name": service, "state": "running"}])
+            with self.subTest(service=service):
+                with self.assertRaisesRegex(ValueError, "teilweise"):
+                    cli.snapshot("qa")
+                with self.assertRaisesRegex(ValueError, "teilweise"):
+                    cli.restore("qa", self.archive, yes=True)
+        self.action.assert_not_called()
+        self.compose.assert_not_called()
+
+    def test_directory_restore_rejects_mismatched_profiles_before_using_services(self):
+        path = self.archive / "manifest.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        for key, value in (("suite_version", "6.2"), ("database", "mysql84"), ("database", None)):
+            with self.subTest(key=key, value=value):
+                path.write_text(json.dumps({**data, key: value}), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "Zielprojekt"):
+                    cli.restore("qa", self.archive, yes=True)
+        self.status.assert_not_called()
+        self.action.assert_not_called()
+        self.compose.assert_not_called()
 
     def test_mysql84_snapshot_and_restore_use_mysql_clients(self):
         self.cfg["database"] = "mysql84"
         snapshot = cli.snapshot("qa")
+        self.assertEqual(json.loads((snapshot / "manifest.json").read_text())["database"], "mysql84")
         with patch.object(cli, "snapshot", return_value=snapshot):
             cli.restore("qa", snapshot, yes=True)
 
