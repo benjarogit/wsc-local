@@ -54,6 +54,29 @@ class BackgroundJobTests(unittest.TestCase):
         except urllib.error.HTTPError as error: response=error
         with response: return response.status, json.load(response)
 
+    def test_create_profile_keeps_php86_and_mysql84_together(self):
+        code, catalog = self.request('/api/catalog')
+        self.assertEqual(code, 200)
+        suite = next(profile for profile in catalog['profiles'] if profile['suite'] == '6.3')
+        self.assertIn('8.6', suite['php_choices'])
+        body = {
+            'action': 'create', 'project': 'combined-profile', 'source': 'zip',
+            'suite': '6.3', 'php': '8.6', 'database': 'mysql84', 'experimental_ack': True,
+        }
+        self.release.set()
+        with patch.object(panel, 'ensure_docker_ready'), patch.object(panel, 'save_setup_credentials') as save:
+            code, response = self.request('/api/workbench', body)
+            self.assertEqual(code, 200)
+            self.assertTrue(response['ok'])
+            self.assertEqual(self.calls, [(
+                'create', 'combined-profile', '--suite', '6.3', '--webserver', 'nginx-php-fpm',
+                '--database', 'mysql84', '--buffer-pool', '128', '--php', '8.6', '--experimental',
+            )])
+            code, _ = self.request('/api/workbench', dict(body, database='mysql8'))
+            self.assertEqual(code, 400)
+            self.assertEqual(len(self.calls), 1)
+            save.assert_called_once()
+
     def test_backup_returns_before_completion_and_reconnects(self):
         code, task=self.request('/api/workbench', {'action':'snapshot','name':'project'})
         self.assertEqual(202, code)

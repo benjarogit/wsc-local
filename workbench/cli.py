@@ -286,13 +286,13 @@ networks:
     return "\n".join(lines) + "\n"
 
 
-def create_project(args: argparse.Namespace) -> str:
+def create_project(args: argparse.Namespace, *, preserve_database_profile: bool = False) -> str:
     if not getattr(args, "standard_https", False):
-        return _create_project(args)
+        return _create_project(args, preserve_database_profile=preserve_database_profile)
 
     PROJECTS.mkdir(parents=True, exist_ok=True)
     with project_write_lock(PROJECTS / ".standard-https.lock", "Die Reservierung für HTTPS auf Port 443 wird bereits geprüft. Bitte erneut versuchen."):
-        return _create_project(args)
+        return _create_project(args, preserve_database_profile=preserve_database_profile)
 
 
 @contextmanager
@@ -316,7 +316,7 @@ def project_write_lock(path: Path, busy_message: str):
                 msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
 
 
-def _create_project(args: argparse.Namespace) -> str:
+def _create_project(args: argparse.Namespace, *, preserve_database_profile: bool = False) -> str:
     if getattr(args, "profile", None):
         profile_path = Path(args.profile).expanduser().resolve()
         if not profile_path.is_file():
@@ -340,9 +340,9 @@ def _create_project(args: argparse.Namespace) -> str:
     if profile["legacy"] and not args.legacy_ack:
         raise ValueError(f"WSC {profile['suite']} ist Legacy. Mit --legacy bestätigen; für neue Projekte wird ein aktuelles Profil empfohlen.")
     database_profile = getattr(args, "database", None) or "mariadb"
-    if database_profile not in DATABASE_PROFILES:
+    if database_profile not in DATABASE_IMAGES:
         raise ValueError("Datenbankprofil muss mariadb, mysql8 oder mysql84 sein.")
-    if profile["suite"] == "6.3" and database_profile == "mysql8":
+    if not preserve_database_profile and profile["suite"] == "6.3" and database_profile == "mysql8":
         raise ValueError("WSC 6.3 benötigt MySQL 8.4 oder MariaDB. Verwende --database mysql84 oder mariadb.")
     webserver_profile = getattr(args, "webserver", None) or "nginx-php-fpm"
     if webserver_profile not in {"nginx-php-fpm", "apache"}:
@@ -1536,6 +1536,15 @@ def buffer_pool_system_check() -> dict[str, str]:
     return {"id": "buffer-pool", "label": label, "status": "ready", "detail": "Alle Projekte nutzen mehr als 128 MiB. WoltLab bewertet das als empfohlen.", "help": ""}
 
 
+def docker_network_hint(output: str) -> str:
+    diagnostic = output.casefold()
+    if "all predefined address pools have been fully subnetted" in diagnostic:
+        return "Docker hat im Standard-Adresspool keine freien Subnetze. Prüfe die Docker-Netze und versuche es danach mit demselben Projekt erneut."
+    if "pool overlaps with other one on this address space" in diagnostic:
+        return "Das Docker-Subnetz überschneidet sich mit einem vorhandenen Netz. Prüfe die Adressbereiche und versuche es danach mit demselben Projekt erneut."
+    return ""
+
+
 def action(name: str, command: str, *args: str) -> str:
     if command == "start":
         _, root, _ = read_project(name)
@@ -1549,9 +1558,9 @@ def _project_action(name: str, command: str, *args: str) -> str:
     fixed_https_port = False
     if starting:
         cfg, root, _ = read_project(name)
-        fixed_https_port = cfg.get("https_port") == 443
         checked_database_profile(cfg)
         require_finished_core_zip_import(root)
+        fixed_https_port = cfg.get("https_port") == STANDARD_HTTPS_PORT
         if not cfg.get("browser_gate_token"):
             cfg["browser_gate_token"] = os.urandom(16).hex()
             (root / "wsc-local.json").write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -1564,19 +1573,24 @@ def _project_action(name: str, command: str, *args: str) -> str:
             args = (*args, "--force-recreate", "web")
     result = compose(name, *args)
     output = (result.stdout + result.stderr).strip()
+    plain_output = re.sub(r"\x1b\[[0-9;]*m", "", output)
+    hint = docker_network_hint(plain_output) if result.returncode and starting else ""
     # Ports can become occupied between project creation and first start.
     # Recover automatically and keep the project's files and database intact.
     port_conflict = (
         result.returncode != 0
         and starting
-        and re.search(r"address already in use|port is already allocated|bind: address", output, re.I) is not None
+        and re.search(r"address already in use|port is already allocated|bind: address", plain_output, re.I) is not None
     )
-    if port_conflict and not fixed_https_port:
+    if port_conflict and not fixed_https_port and not hint:
         cfg, root, secret = read_project(name)
         stopped = compose(name, "down", "--remove-orphans")
         if stopped.returncode:
             raise RuntimeError("Der belegte Port wurde erkannt, aber Docker konnte die teilweise gestarteten Container nicht sauber anhalten. Bitte unter „Prüfen“ die Docker-Logs ansehen.\n\n" + (stopped.stderr or stopped.stdout).strip())
-        env = dict(line.split("=", 1) for line in secret.read_text(encoding="utf-8").splitlines() if "=" in line)
+        config_path = root / "wsc-local.json"
+        previous_config = config_path.read_bytes()
+        previous_environment = secret.read_text(encoding="utf-8")
+        env = dict(line.split("=", 1) for line in previous_environment.splitlines() if "=" in line)
         old_ports = {int(env[key]) for key in ("HTTP_PORT", "HTTPS_PORT", "MAIL_PORT") if key in env}
         tried = set(old_ports)
         last_output = output
@@ -1590,7 +1604,7 @@ def _project_action(name: str, command: str, *args: str) -> str:
             secret.chmod(0o600)
             cfg.update(http_port=candidate, https_port=candidate + 1, mail_port=candidate + 2)
             cfg["url"] = f"https://{cfg.get('domain', f'{name}.localhost')}:{candidate + 1}" if cfg.get("tls_enabled") else f"http://127.0.0.1:{candidate}"
-            (root / "wsc-local.json").write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            config_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
             # A failed bind can leave a Created container with the old port mapping.
             # Remove it explicitly, then force Compose to build a fresh container.
@@ -1601,22 +1615,32 @@ def _project_action(name: str, command: str, *args: str) -> str:
             last_output = (result.stdout + result.stderr).strip()
             if result.returncode == 0:
                 return f"Ein anderer Dienst hat den bisherigen Port belegt. Ich habe freie Ports eingerichtet und das Projekt gestartet.\nAdresse: {cfg['url']}\n{last_output}".strip()
+            last_plain_output = re.sub(r"\x1b\[[0-9;]*m", "", last_output)
+            hint = docker_network_hint(last_plain_output)
+            if hint:
+                # The network failure cannot be resolved by selecting another port.
+                secret.write_text(previous_environment, encoding="utf-8")
+                config_path.write_bytes(previous_config)
+                output += "\n" + last_output
+                plain_output += "\n" + last_plain_output
+                break
             if not re.search(r"address already in use|port is already allocated|bind: address", last_output, re.I):
                 break
             compose(name, "down", "--remove-orphans")
-        raise RuntimeError("Der bisherige Port war belegt. Ich habe die Container mit neuen Ports bis zu achtmal sauber neu erstellt, Docker konnte aber weiterhin keinen Port binden. Öffne „Prüfen“ und kontrolliere, ob Docker Desktop/Engine erreichbar ist.\n\n" + last_output)
+        if not hint:
+            raise RuntimeError("Der bisherige Port war belegt. Ich habe die Container mit neuen Ports bis zu achtmal sauber neu erstellt, Docker konnte aber weiterhin keinen Port binden. Öffne „Prüfen“ und kontrolliere, ob Docker Desktop/Engine erreichbar ist.\n\n" + last_output)
     if result.returncode:
         _, root, _ = read_project(name)
         log_dir = root / "logs"
         log_dir.mkdir(exist_ok=True)
-        (log_dir / "runtime.log").write_text(output, encoding="utf-8")
-        detail = re.sub(r"\x1b\[[0-9;]*m", "", output)[-2200:]
-        if port_conflict:
-            raise RuntimeError(
-                "Ein lokaler Projektport ist belegt. Projekte mit HTTPS auf Port 443 behalten ihre Portzuordnung.\n"
-                f"runtime.log: {log_dir / 'runtime.log'}\n\n{detail}"
-            )
-        raise RuntimeError(f"Docker konnte den Vorgang „{command}“ nicht abschließen. Das vollständige Protokoll liegt unter {log_dir / 'runtime.log'}.\n{detail}")
+        log_path = log_dir / "runtime.log"
+        log_path.write_text(output, encoding="utf-8")
+        if port_conflict and not hint:
+            hint = "Ein lokaler Projektport ist belegt. Projekte mit HTTPS auf Port 443 behalten ihre Portzuordnung."
+        detail = plain_output[-2200:]
+        if hint:
+            raise RuntimeError(f"{hint}\nruntime.log: {log_path}\n{detail}")
+        raise RuntimeError(f"Docker konnte den Vorgang „{command}“ nicht abschließen. Das vollständige Protokoll liegt unter {log_path}.\n{detail}")
     if starting:
         _, root, _ = read_project(name)
         (root / "logs/runtime.log").unlink(missing_ok=True)
@@ -2226,7 +2250,7 @@ WoltLab-Handbuch (eigene Anleitung und Quellen):
             if was_running:
                 action(name, "start", "up", "-d")
             else:
-                action(name, "stop", "down")
+                action(name, "stop", "stop", "--timeout", "60")
         except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired) as exc:
             status_error = f"Der vorherige Projektzustand konnte nicht wiederhergestellt werden.\n{exc}"
             if backup_verified:
@@ -2284,6 +2308,7 @@ def restore(name: str, archive: Path, yes: bool = False) -> str:
         answer = input(f"Restore für '{name}' überschreibt aktuelle Dateien und Datenbank. Fortfahren? [ja/NEIN] ")
         if answer.strip().lower() != "ja":
             return "Abgebrochen."
+    require_finished_core_zip_import(root)
     if archive.is_dir():
         snap = archive
         manifest = json.loads((snap / "manifest.json").read_text(encoding="utf-8"))
@@ -2319,25 +2344,33 @@ def restore(name: str, archive: Path, yes: bool = False) -> str:
         except Exception:
             shutil.rmtree(work, ignore_errors=True)
             raise
-    was_running = project_status(name)["running"]
     restored = False
+    stop_attempted = False
+    staging = None
     try:
+        sql_text = dump.read_text(encoding="utf-8")
+        was_running = project_status(name)["running"]
         if (root / "site/global.php").is_file():
             safety_copy = snapshot(name)
             print(f"Sicherung vor Restore: {safety_copy}")
-        action(name, "stop", "down")
-        replacement = root / ".site-restore"
-        shutil.rmtree(replacement, ignore_errors=True)
-        shutil.copytree(site, replacement)
+        staging = Path(tempfile.mkdtemp(prefix=".wsc-restore-", dir=root))
+        replacement = staging / "site"
+        shutil.copytree(site, replacement, copy_function=copy_snapshot_file)
         config_updated = align_database_config(replacement, secret)
-        action(name, "start database", "up", "-d", "--wait", "database")
+        # A restore only needs stopped services. Removing the Compose network
+        # would require allocating a subnet before the database could be started.
+        stop_attempted = True
+        action(name, "stop", "stop", "--timeout", "60")
+        database = compose(name, "up", "-d", "--wait", "database")
+        if database.returncode:
+            raise RuntimeError(database.stderr.strip() or "Datenbank konnte für den Restore nicht gestartet werden.")
         db_client, root_var, database_var = _database_client(cfg)
         drop_command = f'{db_client} -uroot -p"${root_var}" -e "DROP DATABASE IF EXISTS woltlab; CREATE DATABASE woltlab;"'
         proc = compose(name, "exec", "-T", "database", "sh", "-lc", drop_command, timeout=900)
         if proc.returncode:
             raise RuntimeError("Datenbank konnte für den Restore nicht vorbereitet werden: " + proc.stderr.strip())
         import_command = f'{db_client} -uroot -p"${root_var}" "${database_var}"'
-        sql = compose(name, "exec", "-T", "database", "sh", "-lc", import_command, input_text=dump.read_text(encoding="utf-8"), timeout=900)
+        sql = compose(name, "exec", "-T", "database", "sh", "-lc", import_command, input_text=sql_text, timeout=900)
         if sql.returncode:
             raise RuntimeError("Datenbank-Restore fehlgeschlagen: " + sql.stderr.strip() + (f" Die vorherige Sicherung liegt unter {safety_copy}." if 'safety_copy' in locals() else ""))
         old = root / ".site-before-restore"
@@ -2360,14 +2393,19 @@ def restore(name: str, archive: Path, yes: bool = False) -> str:
             message += " Prüfe config.inc.php und Datenbankzugangsdaten; automatische Anpassung war mit diesem Dateiformat nicht möglich."
         return message
     finally:
+        if staging is not None:
+            shutil.rmtree(staging, ignore_errors=True)
         if 'work' in locals():
             shutil.rmtree(work, ignore_errors=True)
         if restored and was_running:
             action(name, "start", "up", "-d")
-        elif not restored:
-            action(name, "cleanup", "down")
-        else:
-            action(name, "cleanup", "down")
+        elif stop_attempted:
+            try:
+                action(name, "stop", "stop", "--timeout", "60")
+            except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired) as exc:
+                if restored:
+                    raise
+                print(f"Projekt konnte nach fehlgeschlagenem Restore nicht angehalten werden: {exc}", file=sys.stderr)
 
 
 def parse_env(path: Path) -> dict[str, str]:
@@ -2387,7 +2425,7 @@ def import_legacy(source: Path, name: str) -> str:
     database = database_from_compose(old_compose)
     webserver = "apache" if "apache" in old_dockerfile.lower() else "nginx-php-fpm"
     args = argparse.Namespace(name=name, suite=suite, php=None, legacy_ack=True, experimental_ack=True, port=None, zip=None, download_core=False, version="6.2.8", sha256=None, database=database, webserver=webserver)
-    msg = create_project(args)
+    msg = create_project(args, preserve_database_profile=True)
     _, dest, _ = read_project(name)
     shutil.copytree(source / "woltlab", dest / "site", dirs_exist_ok=True)
     old_snaps = source / "snapshots"
@@ -2421,7 +2459,7 @@ def import_bundle(source: Path, name: str) -> str:
     if pool not in BUFFER_POOL_SIZES:
         pool = 128
     create_args = argparse.Namespace(name=name, suite=cfg["suite_version"], php=cfg.get("php_version"), legacy_ack=True, experimental_ack=True, port=None, zip=None, download_core=False, version="6.2.8", sha256=None, database=cfg.get("database", "mariadb"), webserver=cfg.get("webserver", "nginx-php-fpm"), buffer_pool=pool)
-    create_project(create_args)
+    create_project(create_args, preserve_database_profile=True)
     return restore(name, source, yes=True)
 
 
@@ -2446,7 +2484,7 @@ def import_legacy_snapshot(source: Path, name: str) -> str:
         database = database_from_compose(legacy_compose)
         webserver = "apache" if "apache" in legacy_dockerfile.lower() else "nginx-php-fpm"
         create_args = argparse.Namespace(name=name, suite=suite, php=None, legacy_ack=True, experimental_ack=True, port=None, zip=None, download_core=False, version="6.2.8", sha256=None, database=database, webserver=webserver)
-        create_project(create_args)
+        create_project(create_args, preserve_database_profile=True)
         _, target_root, _ = read_project(name)
     work = Path(tempfile.mkdtemp(prefix="wsc-legacy-snapshot-"))
     try:
