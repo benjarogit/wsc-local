@@ -6,11 +6,13 @@
 
 - Bei unbekanntem Datenbankprofil verhindert WSC Lokal den Start mit einem falschen Datenbankserver. Verwenden Sie eine Version, die das Profil unterstützt.
 - Die automatische Einrichtung und der ACP-Direktlogin senden bei Formularen die geprüfte Projektadresse als Origin. Damit erkennt die Suite 6.3 die erste ACP-Anmeldung auch ohne bestehende Sitzung.
+- Das 6.3-Entwicklungsprofil lehnt PHP-Versionen unter 8.4.28 ab. Der Hinweis im Dashboard übernimmt die Mindestversion aus dem Profilkatalog.
 
 ### English
 
 - WSC Lokal prevents startup with the wrong database engine when the database profile is unknown. Use a version that supports the profile.
 - Automatic setup and direct ACP login now send the verified project origin with form submissions so Suite 6.3 accepts the first ACP login without an existing session.
+- The 6.3 development profile rejects PHP versions below 8.4.28. The dashboard reads the minimum version from the profile catalogue.
 
 ## 1.2.7 – 2026-11-12
 

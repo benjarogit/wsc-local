@@ -33,7 +33,7 @@ async function fixture(options={}){
    else{upgraded=updatePolls>=3;data={phase:upgraded?'done':'installing',target:'1.2.1'};}
   }else if(url.pathname==='/api/server/restart'){calls.push({action:'restart'});restarted=true;data={ok:true};status=202;}
   else if(url.pathname==='/api/version')data={version:restarted?'restarted-build':'updated-build',release_version:(upgraded||restarted)?'1.2.1':'1.2.0'};
-  else if(url.pathname==='/api/catalog')data={profiles:[]};
+  else if(url.pathname==='/api/catalog')data={profiles:options.profiles || []};
   else if(url.pathname.endsWith('/snapshots'))data={items:[{name:'20261028_120000'}]};
   else if(url.pathname.endsWith('/exports'))data={items:[{name:'e2e-project-20261028_120000.tar.gz',size:1024}]};
   else if(url.pathname.endsWith('/acp-login')||url.pathname==='/api/system/install'){
@@ -71,6 +71,27 @@ test('delete requires matching project name in the modal',async()=>{const {conte
 test('upload dialog validates size and shows a separate change preview',async()=>{const {context,page,card,calls,errors}=await fixture();await card.locator('[data-action=uploads]').click();await page.locator('#action-input').fill('invalid');await page.locator('#action-accept').click();assert.equal(await page.locator('#action-input-error').isVisible(),true);assert.equal(calls.length,0);await page.locator('#action-input').fill('256M');await page.locator('#action-accept').click();await page.locator('.change-preview').waitFor();assert.match(await page.locator('.change-preview').innerText(),/upload_max_filesize/);await page.locator('#action-accept').click();await page.waitForFunction(()=>document.querySelector('#operation-status').hidden);assert.deepEqual(calls.map(c=>c.action),['uploads_preview','uploads_apply']);assert.deepEqual(errors,[]);await context.close();});
 
  test('reload discovers a started tool even when its initial response was lost',async()=>{const {context,page,card,errors}=await fixture({dropResponse:true});await card.locator('[data-action=guide_directory]').click();await page.locator('#action-accept').click();await page.waitForFunction(()=>document.querySelector('#operation-result').classList.contains('error'));await page.reload({waitUntil:'networkidle'});await page.locator('#action-dialog').waitFor({state:'visible'});assert.match(await page.locator('#action-heading').innerText(),/Sicherung erstellt/);await page.locator('#action-accept').click();assert.deepEqual(errors,[]);await context.close();});
+
+test('the 6.3 hint follows the catalogue minimum in both languages', async () => {
+ const {context,page,errors}=await fixture({profiles:[{suite:'6.3',php_min:'8.4.31',php_choices:['8.5','8.6']}]});
+ try {
+  for(const [language,expected] of [['de','PHP ab 8.4.31.'],['en','PHP 8.4.31 or later.']]){
+   if(language==='en'){
+    await page.locator('#language-toggle').click();
+    await page.waitForFunction(()=>document.documentElement.lang==='en');
+    await page.waitForLoadState('networkidle');
+   }
+   await page.locator('[data-create-open]:visible').first().click({timeout:3000});
+   await page.locator('#suite-version').selectOption('6.3',{timeout:3000});
+   assert.ok((await page.locator('#suite-hint').innerText()).includes(expected));
+   assert.deepEqual(await page.locator('#php-version option').evaluateAll(items=>items.map(item=>item.value)),['8.5','8.6']);
+   await page.locator('#suite-version').selectOption('6.2');
+   assert.doesNotMatch(await page.locator('#suite-hint').innerText(),/8\.4\.31/);
+   await page.keyboard.press('Escape');
+  }
+  assert.deepEqual(errors,[]);
+ }finally{await context.close();}
+});
 
 test('German is default; English persists and leaves credentials untouched',async()=>{
  const username='Sicherung erstellen',password='Projekt vorbereiten " <&';

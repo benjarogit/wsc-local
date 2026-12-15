@@ -38,7 +38,7 @@
     {
       "suite": "6.3",
       "php_choices": ["8.5", "8.6"],
-      "php_min": "8.4.23",
+      "php_min": "8.4.28",
       "php_max": "8.6",
       "legacy": false,
       "channel": "development",
