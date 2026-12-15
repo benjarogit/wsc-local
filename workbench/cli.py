@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import http.cookiejar
 import hashlib
 import html
 import http.client
 from html.parser import HTMLParser
 import io
+import ipaddress
 import json
 import locale
 import os
@@ -16,6 +18,7 @@ import shutil
 import shlex
 import socket
 import ssl
+import stat
 import subprocess
 import sys
 import tarfile
@@ -24,6 +27,8 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from xml.etree import ElementTree
@@ -38,6 +43,9 @@ PROJECTS = DATA / "projects"
 SECRETS = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "wsc-local/secrets"
 PROFILES = json.loads((ROOT / "workbench/profiles.json").read_text(encoding="utf-8"))["profiles"]
 HANDBOOK = "https://manual.woltlab.com/de/"
+STANDARD_HTTPS_PORT = 443
+CORE_ZIP_IMPORT_LOCK = ".core-zip-import.lock"
+CORE_ZIP_IMPORT_PENDING = ".core-zip-import-pending.json"
 
 
 def instance_paths(name: str) -> tuple[Path, Path]:
@@ -57,14 +65,28 @@ def read_project(name: str) -> tuple[dict[str, Any], Path, Path]:
     return cfg, root, secret
 
 
+DATABASE_IMAGES = {"mariadb": "mariadb:10.11", "mysql8": "mysql:8.0", "mysql84": "mysql:8.4"}
+DATABASE_PROFILES = tuple(DATABASE_IMAGES)
+
+
+def checked_database_profile(cfg: dict[str, Any]) -> str:
+    # Only projects predating explicit profiles may use the original default.
+    profile = cfg.get("database", "mariadb")
+    if profile not in DATABASE_PROFILES:
+        raise ValueError("Unbekanntes Datenbankprofil. Bitte eine passende Version von WSC Lokal verwenden.")
+    return profile
+
+
 def compose(name: str, *args: str, timeout: int = 900, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
     cfg, root, secret = read_project(name)
     if not secret.is_file():
         raise ValueError(f"Lokale Geheimnisse fehlen für '{name}'.")
-    generated = compose_text(root, cfg)
     compose_file = root / "compose.yaml"
-    if not compose_file.is_file() or compose_file.read_text(encoding="utf-8") != generated:
-        compose_file.write_text(generated, encoding="utf-8")
+    # An older client can inspect or stop the existing stack without regenerating it.
+    if not (args[:1] in (("ps",), ("stop",)) and compose_file.is_file()):
+        generated = compose_text(root, cfg)
+        if not compose_file.is_file() or compose_file.read_text(encoding="utf-8") != generated:
+            compose_file.write_text(generated, encoding="utf-8")
     # The panel may inherit COMPOSE_PROJECT_NAME from the legacy stack. Pin
     # every Workbench command to this instance's project so status and actions
     # cannot accidentally target that shared stack.
@@ -88,7 +110,27 @@ def profile_for(suite: str) -> dict[str, Any]:
     raise ValueError("Unterstützte Profile sind WSC 5.5 bis 6.2 sowie das experimentelle Entwicklungsprofil 6.3.")
 
 
+def php_version_supported(php: str, profile: dict[str, Any], *, container: bool = False) -> bool:
+    if not isinstance(php, str) or not re.fullmatch(r"[0-9]{1,2}\.[0-9]{1,2}(?:\.[0-9]{1,3})?", php):
+        return False
+    version = tuple(map(int, php.split(".")))
+    minimum = tuple(map(int, profile["php_min"].split(".")))
+    maximum = tuple(map(int, profile["php_max"].split(".")))
+    if container:
+        minimum = max(minimum, (8, 1))
+    return version >= minimum and version[:2] <= maximum
+
+
 BUFFER_POOL_SIZES = (128, 256, 512)
+
+
+DATABASE_LABELS = {"mariadb": "MariaDB 10.11", "mysql8": "MySQL 8.0", "mysql84": "MySQL 8.4"}
+
+
+def database_from_compose(compose: str) -> str:
+    if re.search(r"""image:\s*["']?(?:docker\.io/)?(?:library/)?mysql:8\.4(?=[.@"'\s]|$)""", compose):
+        return "mysql84"
+    return "mysql8" if re.search(r"""image:\s*["']?(?:docker\.io/)?(?:library/)?mysql(?=[:@"'\s]|$)""", compose) else "mariadb"
 
 
 def buffer_pool_mib(cfg: dict[str, Any]) -> int:
@@ -103,12 +145,27 @@ def buffer_pool_mib(cfg: dict[str, Any]) -> int:
     return value
 
 
+def is_ipv4_loopback(host: str) -> bool:
+    try:
+        return ipaddress.IPv4Address(host).is_loopback
+    except ipaddress.AddressValueError:
+        return False
+
+
+def https_bind_address(cfg: dict[str, Any]) -> str:
+    address = ipaddress.IPv4Address(cfg.get("https_bind_address", "127.0.0.1"))
+    if not address.is_loopback:
+        raise ValueError("Die HTTPS-Adresse muss eine lokale IPv4-Loopback-Adresse sein.")
+    return str(address)
+
+
 def compose_text(root: Path, cfg: dict[str, Any]) -> str:
     # All bind paths are absolute to keep Compose independent of the caller's working directory.
     site = root / "site"
     db = root / "data/database"
-    mysql = cfg.get("database", "mariadb") == "mysql8"
-    db_image = "mysql:8.0" if mysql else "mariadb:10.11"
+    database = checked_database_profile(cfg)
+    db_image = DATABASE_IMAGES[database]
+    mysql = database != "mariadb"
     pool = buffer_pool_mib(cfg)
     db_command = f'    command: ["--innodb-buffer-pool-size={pool}M"]\n' if pool != 128 else ""
     db_health = 'test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p$$MYSQL_ROOT_PASSWORD --silent"]' if mysql else 'test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]'
@@ -127,7 +184,7 @@ def compose_text(root: Path, cfg: dict[str, Any]) -> str:
         PHP_VERSION: {cfg["php_version"]}
     ports:
       - "127.0.0.1:${{HTTP_PORT}}:80"
-      - "127.0.0.1:${{HTTPS_PORT}}:443"
+      - "{https_bind_address(cfg)}:${{HTTPS_PORT}}:443"
     volumes:
       - {site.as_posix()}:/var/www/html
       - {root.as_posix()}/config/php.ini:/usr/local/etc/php/conf.d/99-wsc.ini:ro
@@ -174,7 +231,7 @@ def compose_text(root: Path, cfg: dict[str, Any]) -> str:
     image: nginx:stable-alpine
     ports:
       - "127.0.0.1:${{HTTP_PORT}}:80"
-      - "127.0.0.1:${{HTTPS_PORT}}:443"
+      - "{https_bind_address(cfg)}:${{HTTPS_PORT}}:443"
     volumes:
       - {site.as_posix()}:/var/www/html:ro
       - {root.as_posix()}/config/nginx.conf:/etc/nginx/conf.d/default.conf:ro
@@ -229,7 +286,37 @@ networks:
     return "\n".join(lines) + "\n"
 
 
-def create_project(args: argparse.Namespace) -> str:
+def create_project(args: argparse.Namespace, *, preserve_database_profile: bool = False) -> str:
+    if not getattr(args, "standard_https", False):
+        return _create_project(args, preserve_database_profile=preserve_database_profile)
+
+    PROJECTS.mkdir(parents=True, exist_ok=True)
+    with project_write_lock(PROJECTS / ".standard-https.lock", "Die Reservierung für HTTPS auf Port 443 wird bereits geprüft. Bitte erneut versuchen."):
+        return _create_project(args, preserve_database_profile=preserve_database_profile)
+
+
+@contextmanager
+def project_write_lock(path: Path, busy_message: str):
+    # The OS releases this lock if its owner exits unexpectedly.
+    with path.open("a+b") as lock:
+        lock.seek(0)
+        try:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise RuntimeError(busy_message) from exc
+        try:
+            yield
+        finally:
+            if os.name == "nt":
+                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+def _create_project(args: argparse.Namespace, *, preserve_database_profile: bool = False) -> str:
     if getattr(args, "profile", None):
         profile_path = Path(args.profile).expanduser().resolve()
         if not profile_path.is_file():
@@ -247,31 +334,33 @@ def create_project(args: argparse.Namespace) -> str:
     profile = profile_for(args.suite)
     if profile.get("channel") == "development" and not getattr(args, "experimental_ack", False):
         raise ValueError("WSC 6.3 ist ein inoffizieller Alpha-Entwicklungsbuild. Nutzung mit --experimental ausdrücklich bestätigen.")
-    php = args.php or ("8.1" if profile["suite"] == "5.5" else "8.5" if profile["suite"] == "6.3" else "8.4" if profile["suite"] == "6.2" else "8.3")
-    prefix = ".".join(php.split(".")[:2])
-    if prefix not in {"8.1", "8.2", "8.3", "8.4", "8.5"}:
-        raise ValueError("Der PHP-Container unterstützt derzeit die Profile 8.1 bis 8.5. Für Legacy-WSC 5.5 wird PHP 8.1 verwendet.")
-    php_tuple = tuple(int(part) for part in php.split("."))
-    minimum_tuple = tuple(int(part) for part in profile["php_min"].split("."))
-    maximum_tuple = tuple(int(part) for part in profile["php_max"].split("."))
-    if php_tuple < minimum_tuple or php_tuple > maximum_tuple:
+    php = args.php or profile["php_choices"][0]
+    if not php_version_supported(php, profile, container=True):
         raise ValueError(f"PHP {php} liegt außerhalb des WoltLab-Profils {profile['php_min']} bis {profile['php_max']}. Quelle: {PROFILES and 'https://manual.woltlab.com/de/php-compatibility/'}")
     if profile["legacy"] and not args.legacy_ack:
         raise ValueError(f"WSC {profile['suite']} ist Legacy. Mit --legacy bestätigen; für neue Projekte wird ein aktuelles Profil empfohlen.")
     database_profile = getattr(args, "database", None) or "mariadb"
-    if database_profile not in {"mariadb", "mysql8"}:
-        raise ValueError("Datenbankprofil muss mariadb oder mysql8 sein.")
+    if database_profile not in DATABASE_IMAGES:
+        raise ValueError("Datenbankprofil muss mariadb, mysql8 oder mysql84 sein.")
+    if not preserve_database_profile and profile["suite"] == "6.3" and database_profile == "mysql8":
+        raise ValueError("WSC 6.3 benötigt MySQL 8.4 oder MariaDB. Verwende --database mysql84 oder mariadb.")
     webserver_profile = getattr(args, "webserver", None) or "nginx-php-fpm"
     if webserver_profile not in {"nginx-php-fpm", "apache"}:
         raise ValueError("Webserverprofil muss nginx-php-fpm oder apache sein.")
     reserved = reserved_ports()
-    port = args.port or next((p for p in range(8080, 8500) if all(p + offset not in reserved and not port_taken(p + offset) for offset in range(3))), None)
+    standard_https = getattr(args, "standard_https", False)
+    if standard_https and (STANDARD_HTTPS_PORT in reserved or port_taken(STANDARD_HTTPS_PORT)):
+        raise ValueError("Der HTTPS-Standardport 443 ist bereits belegt oder für ein anderes Projekt reserviert.")
+    offsets = (0, 2) if standard_https else (0, 1, 2)
+    port = args.port or next((p for p in range(8080, 8500) if all(p + offset not in reserved and not port_taken(p + offset) for offset in offsets)), None)
     if port is None:
-        raise ValueError("Kein freies lokales Port-Trio zwischen 8080 und 8501 gefunden.")
+        raise ValueError("Keine freien lokalen Projektports zwischen 8080 und 8501 gefunden.")
     if port < 1024 or port > 65533:
         raise ValueError("Projektport muss zwischen 1024 und 65533 liegen.")
-    if any(p in reserved or port_taken(p) for p in (port, port + 1, port + 2)):
-        raise ValueError(f"Mindestens einer der Ports {port}–{port + 2} wird bereits verwendet.")
+    occupied = next((port + offset for offset in offsets if port + offset in reserved or port_taken(port + offset)), None)
+    if occupied is not None:
+        raise ValueError(f"Der lokale Projektport {occupied} wird bereits verwendet.")
+    https_port = STANDARD_HTTPS_PORT if standard_https else port + 1
     password = os.urandom(24).hex()
     project = f"wsc-{args.name}"
     cfg = {
@@ -289,7 +378,7 @@ def create_project(args: argparse.Namespace) -> str:
         "host": "127.0.0.1",
         "http_port": port,
         "url": f"http://127.0.0.1:{port}",
-        "https_port": port + 1,
+        "https_port": https_port,
         "mail_port": port + 2,
         "mail_service": "mailpit",
         "browser_gate_token": os.urandom(16).hex(),
@@ -314,7 +403,7 @@ def create_project(args: argparse.Namespace) -> str:
     (root / "tls/fullchain.pem").touch()
     (root / "tls/privkey.pem").touch()
     admin_password = os.urandom(24).hex()
-    secret.write_text(f"HTTP_PORT={port}\nHTTPS_PORT={port + 1}\nMAIL_PORT={port + 2}\nHOST_UID={os.getuid() if hasattr(os, 'getuid') else 1000}\nHOST_GID={os.getgid() if hasattr(os, 'getgid') else 1000}\nMYSQL_DATABASE=woltlab\nMYSQL_USER=wsc\nMYSQL_PASSWORD={password}\nMYSQL_ROOT_PASSWORD={os.urandom(24).hex()}\nWSC_ADMIN_USERNAME=admin\nWSC_ADMIN_EMAIL=admin@example.test\nWSC_ADMIN_PASSWORD={admin_password}\n", encoding="utf-8")
+    secret.write_text(f"HTTP_PORT={port}\nHTTPS_PORT={https_port}\nMAIL_PORT={port + 2}\nHOST_UID={os.getuid() if hasattr(os, 'getuid') else 1000}\nHOST_GID={os.getgid() if hasattr(os, 'getgid') else 1000}\nMYSQL_DATABASE=woltlab\nMYSQL_USER=wsc\nMYSQL_PASSWORD={password}\nMYSQL_ROOT_PASSWORD={os.urandom(24).hex()}\nWSC_ADMIN_USERNAME=admin\nWSC_ADMIN_EMAIL=admin@example.test\nWSC_ADMIN_PASSWORD={admin_password}\n", encoding="utf-8")
     secret.chmod(0o600)
     (root / "wsc-local.json").write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     (root / "compose.yaml").write_text(compose_text(root, cfg), encoding="utf-8")
@@ -331,10 +420,10 @@ def create_project(args: argparse.Namespace) -> str:
         secret.unlink(missing_ok=True)
         raise
     write_browser_preflight(root, cfg)
-    database_label = "MySQL 8" if database_profile == "mysql8" else "MariaDB 10.11"
+    database_label = DATABASE_LABELS[database_profile]
     webserver_label = "Apache · PHP" if webserver_profile == "apache" else "Nginx/PHP-FPM"
     profile_label = " · LEGACY (EOL)" if profile["legacy"] else " · ALPHA (inoffiziell)" if profile.get("unofficial") else ""
-    next_step = f"\nLokales HTTPS wird bei der automatischen Einrichtung aktiviert: wsc install {args.name}" if profile.get("requires_https") else ""
+    next_step = f"\nLokales HTTPS wird bei der automatischen Einrichtung aktiviert: wsc install {args.name}" if standard_https or profile.get("requires_https") else ""
     return f"Projekt '{args.name}' angelegt: {root}\nProfil: WSC {profile['suite']}{profile_label} · PHP {php} · {webserver_label} · {database_label}\nAdresse nach dem Start: {cfg['url']}\nWSC-Core-ZIP: {'eingespielt' if args.zip or getattr(args, 'download_core', False) else 'noch nicht vorhanden – offizielles Core laden oder wsc install-zip ' + args.name + ' DATEI.zip'}{next_step}"
 
 
@@ -365,20 +454,26 @@ def reserved_ports(exclude: str = "") -> set[int]:
         if name == exclude:
             continue
         cfg, _, _ = read_project(name)
-        ports.update(int(cfg[key]) for key in ("http_port", "https_port", "mail_port") if key in cfg)
+        ports.update(int(cfg[key]) for key in ("http_port", "mail_port") if key in cfg)
+        if "https_port" in cfg and https_bind_address(cfg) == "127.0.0.1":
+            ports.add(int(cfg["https_port"]))
     return ports
 
 
-def port_taken(port: int) -> bool:
+def port_taken(port: int, address: str = "127.0.0.1") -> bool:
     import socket
     with socket.socket() as sock:
-        return sock.connect_ex(("127.0.0.1", port)) == 0
+        return sock.connect_ex((address, port)) == 0
 
 
 def install_zip(zip_path: Path, destination: Path) -> None:
+    project_root = destination.parent
+    config_path = project_root / "wsc-local.json"
+    cfg = json.loads(config_path.read_text(encoding="utf-8")) if config_path.is_file() else None
+    if cfg is not None:
+        ensure_core_zip_target_writable(project_root, cfg)
     if not zip_path.is_file():
         raise ValueError(f"ZIP nicht gefunden: {zip_path}")
-    import zipfile
     if not zipfile.is_zipfile(zip_path):
         raise ValueError("Die Datei ist kein gültiges ZIP-Archiv.")
     with tempfile.TemporaryDirectory(prefix="wsc-zip-") as temp_dir:
@@ -401,10 +496,113 @@ def install_zip(zip_path: Path, destination: Path) -> None:
         # mark it 0700, which prevents the separate Nginx container user from
         # traversing the bind-mounted document root and returns a misleading 404.
         destination.chmod(destination.stat().st_mode | 0o755)
-    project_root = destination.parent
-    config_path = project_root / "wsc-local.json"
-    if config_path.is_file():
-        write_browser_preflight(project_root, json.loads(config_path.read_text(encoding="utf-8")))
+    if cfg is not None:
+        write_browser_preflight(project_root, cfg)
+
+
+def import_core_zip(name: str, source_zip: Path, sha256: str, source_url: str, source_commit: str) -> str:
+    """Import a pinned local installer before any Suite files exist."""
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", sha256) or not re.fullmatch(r"[0-9a-fA-F]{40}", source_commit):
+        raise ValueError("Erwartet werden ein SHA-256-Wert und ein vollständiger Git-Commit.")
+    if not re.fullmatch(r"https://[A-Za-z0-9.-]+(?:/[A-Za-z0-9._-]+)+/?", source_url):
+        raise ValueError("Die Core-Quelle muss eine HTTPS-Repository-Adresse sein.")
+    sha256, source_commit = sha256.lower(), source_commit.lower()
+    _, root, _ = read_project(name)
+    with project_write_lock(root / CORE_ZIP_IMPORT_LOCK, "Für dieses Projekt wird bereits ein ZIP importiert."):
+        label = f"wcf-local-{source_commit}-{sha256}"
+        identity = dict(core_version=label, core_sha256=sha256, core_source=source_url, core_source_commit=source_commit)
+        pending_path = root / CORE_ZIP_IMPORT_PENDING
+        if pending_path.is_symlink():
+            raise ValueError("Der Nachweis zum laufenden ZIP-Import darf keine Verknüpfung sein.")
+        pending = None
+        if pending_path.exists():
+            pending = json.loads(pending_path.read_text(encoding="utf-8"))
+            if not isinstance(pending, dict) or pending.get("identity") != identity:
+                raise ValueError("Wiederhole den unterbrochenen Core-ZIP-Import mit demselben Archiv und Quellstand.")
+
+        site = root / "site"
+        installer_files = ("WCFSetup.tar.gz", "test.php", "install.php")
+        preflight = {"wsc-local-check.html", "wsc-local-browser-check.php"}
+        allowed = preflight | set(installer_files) if pending is not None else preflight
+        if site.is_symlink() or not site.is_dir() or any(p.name not in allowed or p.is_symlink() or not p.is_file() for p in site.iterdir()):
+            raise ValueError("Ein verifiziertes Core-ZIP benötigt ein neues Projekt ohne vorhandene Suite-Dateien.")
+
+        downloads = DATA / "downloads"
+        downloads.mkdir(parents=True, exist_ok=True)
+        cached_zip = downloads / f"{label}-core.zip"
+        with tempfile.TemporaryDirectory(prefix=".core-zip-", dir=downloads) as cache_folder, tempfile.TemporaryDirectory(prefix=".core-import-", dir=root) as stage_folder:
+            candidate = Path(cache_folder) / "core.zip"
+            shutil.copyfile(source_zip, candidate)
+            candidate.chmod(0o600)
+            if file_hash(candidate) != sha256:
+                raise ValueError("Die SHA-256-Prüfung des lokalen Core-ZIP ist fehlgeschlagen.")
+
+            try:
+                with zipfile.ZipFile(candidate) as archive:
+                    members = archive.infolist()
+                    if (sorted(item.orig_filename for item in members) != sorted(installer_files)
+                            or any(stat.S_IFMT(item.external_attr >> 16) not in (0, stat.S_IFREG) for item in members)):
+                        raise ValueError("Das Core-ZIP darf nur install.php, test.php und WCFSetup.tar.gz enthalten.")
+            except zipfile.BadZipFile as exc:
+                raise ValueError("Das Core-ZIP ist kein gültiges ZIP-Archiv.") from exc
+
+            stage = Path(stage_folder)
+            install_zip(candidate, stage / "site")
+            payload = stage / "site"
+            try:
+                with tarfile.open(payload / "WCFSetup.tar.gz", "r:gz") as setup:
+                    packages = [member for member in setup if member.name == "install/packages/com.woltlab.wcf.tar"]
+                    if len(packages) != 1 or not packages[0].isfile() or not packages[0].size:
+                        raise ValueError("Das ZIP enthält kein eindeutiges reguläres WoltLab-Core-Paket.")
+            except tarfile.TarError as exc:
+                raise ValueError("Das ZIP enthält kein WoltLab-Core-Paket.") from exc
+            if cached_zip.is_symlink() or (cached_zip.exists() and file_hash(cached_zip) != sha256):
+                raise ValueError("Das gespeicherte Core-ZIP stimmt nicht mit seiner Archividentität überein.")
+            if not cached_zip.exists():
+                candidate.replace(cached_zip)
+
+            manifest = {"identity": identity, "files": {path: file_hash(payload / path) for path in installer_files}}
+            if pending is not None and pending != manifest:
+                raise ValueError("Der unterbrochene Core-ZIP-Import passt nicht mehr zum geprüften Archiv.")
+            for path, checksum in manifest["files"].items():
+                if (site / path).exists() and file_hash(site / path) != checksum:
+                    raise ValueError("Vorhandene Setup-Dateien stimmen nicht mit dem unterbrochenen Import überein.")
+
+            if pending is None:
+                staged_pending = stage / CORE_ZIP_IMPORT_PENDING
+                staged_pending.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+                staged_pending.replace(pending_path)
+
+            cfg, _, _ = read_project(name)
+            cfg.update(identity)
+            metadata = stage / "wsc-local.json"
+            metadata.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            published = []
+            try:
+                for path in installer_files:
+                    destination = site / path
+                    if not destination.exists():
+                        (payload / path).replace(destination)
+                        published.append(destination)
+                metadata.replace(root / "wsc-local.json")
+            except OSError:
+                for destination in published:
+                    destination.unlink(missing_ok=True)
+                raise
+            pending_path.unlink()
+    return f"Core-ZIP mit geprüfter SHA-256 und Quellencommit für '{name}' hinterlegt."
+
+
+def require_finished_core_zip_import(root: Path) -> None:
+    pending = root / CORE_ZIP_IMPORT_PENDING
+    if pending.exists() or pending.is_symlink():
+        raise ValueError("Der Core-ZIP-Import ist unterbrochen. Wiederhole den Import mit demselben Archiv und Quellstand.")
+
+
+def ensure_core_zip_target_writable(root: Path, cfg: dict[str, Any]) -> None:
+    require_finished_core_zip_import(root)
+    if cfg.get("core_source_commit"):
+        raise ValueError("Ein Projekt mit verifiziertem Core-ZIP lässt sich nicht mit einem anderen ZIP überschreiben.")
 
 
 def write_browser_preflight(root: Path, cfg: dict[str, Any]) -> None:
@@ -612,11 +810,18 @@ def ensure_apache_preflight_gate(config_path: Path, gate_token: str = "1") -> bo
 
 
 def download_core_project(name: str, version: str, expected_sha256: str | None = None) -> str:
+    _, root, _ = read_project(name)
+    with project_write_lock(root / CORE_ZIP_IMPORT_LOCK, "Für dieses Projekt läuft bereits ein Core-Import oder eine Installation."):
+        return _download_core_project(name, version, expected_sha256)
+
+
+def _download_core_project(name: str, version: str, expected_sha256: str | None = None) -> str:
     cfg, root, _ = read_project(name)
+    ensure_core_zip_target_writable(root, cfg)
     if cfg["suite_version"] == "6.3":
         if version not in {None, "latest", "6.3"}:
             raise ValueError("Für WSC 6.3 wird automatisch der neueste Alpha-Testbuild geladen; eigene Archive bitte mit wsc install-zip einspielen.")
-        return download_experimental_63(name, root)
+        return _download_experimental_63(name, root)
     version = version or "6.2.8"
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
         raise ValueError("Core-Version bitte vollständig angeben, zum Beispiel 6.2.8.")
@@ -644,7 +849,7 @@ def download_core_project(name: str, version: str, expected_sha256: str | None =
     return f"WoltLab Suite Core {version} heruntergeladen und als ZIP geprüft."
 
 
-def download_experimental_63(name: str, root: Path) -> str:
+def _download_experimental_63(name: str, root: Path) -> str:
     """Download a community-built WSC 6.3 alpha archive and verify its published digest."""
     api_url = "https://api.github.com/repos/YoureCom/wsc-63-testbuilds/releases?per_page=100"
     def fetch(url: str, limit: int, *, github_api: bool = False) -> bytes:
@@ -785,7 +990,9 @@ class _IPv4HTTPSConnection(http.client.HTTPSConnection):
     """Connect over IPv4 but preserve hostname for TLS SNI and cookie scope."""
 
     def connect(self) -> None:
-        sock = socket.create_connection(("127.0.0.1", self.port), self.timeout, self.source_address)
+        host = self.host
+        address = host if is_ipv4_loopback(host) else "127.0.0.1"
+        sock = socket.create_connection((address, self.port), self.timeout, self.source_address)
         self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
 
 
@@ -797,6 +1004,22 @@ class _IPv4HTTPHandler(urllib.request.HTTPHandler):
 class _IPv4HTTPSHandler(urllib.request.HTTPSHandler):
     def https_open(self, req: urllib.request.Request) -> Any:
         return self.do_open(lambda host, **kwargs: _IPv4HTTPSConnection(host, context=self._context, **kwargs), req)
+
+
+class _SetupOriginHandler(urllib.request.BaseHandler):
+    """Keep automatic setup form submissions and redirects on the selected project."""
+
+    def __init__(self, base: str):
+        origin = urllib.parse.urlsplit(base)
+        self.origin = origin.scheme, origin.netloc.lower()
+
+    def default_open(self, request: urllib.request.Request) -> None:
+        target = urllib.parse.urlsplit(request.full_url)
+        if (target.scheme, target.netloc.lower()) != self.origin:
+            raise RuntimeError("Die WoltLab-Einrichtung hat ein Ziel außerhalb des gewählten Projekts angegeben.")
+        if request.get_method() == "POST":
+            # Sessionless forms in Suite 6.3 require the verified request origin.
+            request.add_unredirected_header("Origin", f"{self.origin[0]}://{self.origin[1]}")
 
 
 def write_install_state(root: Path, state: str, stage: str, error: str = "") -> None:
@@ -812,7 +1035,7 @@ def write_install_state(root: Path, state: str, stage: str, error: str = "") -> 
 
 def apply_local_port_compatibility(root: Path, cfg: dict[str, Any]) -> None:
     """Correct the verified WSC 6.2/6.3 host comparison for local authorities."""
-    if cfg.get("suite_version") not in {"6.2", "6.3"}:
+    if cfg.get("https_port") == STANDARD_HTTPS_PORT or cfg.get("suite_version") not in {"6.2", "6.3"}:
         return
     path = root / "site/lib/system/request/RequestHandler.class.php"
     original = path.read_text(encoding="utf-8")
@@ -854,7 +1077,78 @@ def verify_page_language(page: str, language: str) -> None:
         raise RuntimeError('WoltLab wurde nicht in der gewählten Sprache eingerichtet. Die Installation wird nicht als einsatzbereit markiert.')
 
 
+def core_installation_queue(page: str) -> tuple[str, bool]:
+    modern = re.findall(r'\bvoid\s+startInstallation\(([1-9][0-9]*)\)', page)
+    legacy = re.findall(r'\bnew\s+WCF\.ACP\.Package\.Installation\(([1-9][0-9]*)\)', page)
+    if len(modern) == 1 and not legacy and 'WoltLabSuite/Core/Acp/Component/Package/Installation' in page:
+        return modern[0], True
+    if len(legacy) == 1 and not modern:
+        return legacy[0], False
+    raise RuntimeError("Die WoltLab-Core-Warteschlange konnte auf der ACP-Setup-Seite nicht eindeutig erkannt werden.")
+
+
+def core_installation_request(base: str, host: str, fields: dict[str, Any], xsrf: str,
+                              modern: bool) -> urllib.request.Request:
+    endpoint = urllib.parse.urljoin(base, "acp/index.php?install-package/&")
+    headers = {"User-Agent": "wsc-local/Workbench", "X-Requested-With": "XMLHttpRequest", "Host": host}
+    values = urllib.parse.urlencode(fields)
+    if modern:
+        headers["X-XSRF-TOKEN"] = xsrf
+        return urllib.request.Request(endpoint + values, headers=headers, method="POST")
+    endpoint += urllib.parse.urlencode({"t": xsrf})
+    return urllib.request.Request(endpoint, data=values.encode("utf-8"), headers=headers, method="POST")
+
+
+def read_core_installation_response(opener: urllib.request.OpenerDirector, request: urllib.request.Request) -> Any:
+    try:
+        with opener.open(request, timeout=300) as result:
+            return json.loads(result.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(f"WoltLab-Core-Warteschlange meldete HTTP {exc.code}.") from None
+    except (OSError, http.client.HTTPException):
+        raise RuntimeError("Verbindung zur WoltLab-Core-Warteschlange fehlgeschlagen.") from None
+    except json.JSONDecodeError:
+        raise RuntimeError("Die WoltLab-Core-Warteschlange lieferte keine gültige Antwort.") from None
+
+
+def core_installation_result(payload: Any, queue_id: str) -> tuple[str, str | None]:
+    if isinstance(payload, dict) and "returnValues" in payload:
+        payload = payload["returnValues"]
+    if not isinstance(payload, dict):
+        raise RuntimeError("Die WoltLab-Core-Warteschlange lieferte keine gültige Antwort.")
+    step = payload.get("step")
+    if step == "success":
+        return queue_id, None
+    if step != "install":
+        raise RuntimeError("WoltLab konnte die Core-Paketwarteschlange nicht abschließen.")
+    if payload.get("innerTemplate") is not None:
+        raise RuntimeError("Die WoltLab-Core-Installation benötigt eine manuelle Eingabe, die wsc-local nicht sicher ausfüllen kann.")
+    current_queue = payload.get("queueID")
+    if current_queue is not None:
+        if type(current_queue) not in (int, str) or not re.fullmatch(r"[1-9][0-9]*", str(current_queue)):
+            raise RuntimeError("Die WoltLab-Core-Warteschlange lieferte eine ungültige Kennung.")
+        queue_id = str(current_queue)
+    node = payload.get("node")
+    if not isinstance(node, str) or not node:
+        raise RuntimeError("Die WoltLab-Core-Warteschlange lieferte keinen gültigen nächsten Schritt.")
+    return queue_id, node
+
+
+def https_binding_lock(root: Path):
+    return project_write_lock(root / ".https-binding.lock", "Die HTTPS-Bindung für dieses Projekt wird bereits geprüft.")
+
+
 def install_woltlab(name: str, language: str | None = None) -> str:
+    _, root, _ = read_project(name)
+    with (
+        https_binding_lock(root),
+        project_write_lock(root / CORE_ZIP_IMPORT_LOCK, "Für dieses Projekt läuft bereits ein Core-Import oder eine Installation."),
+    ):
+        require_finished_core_zip_import(root)
+        return _prepare_woltlab_installation(name, language)
+
+
+def _prepare_woltlab_installation(name: str, language: str | None = None) -> str:
     cfg, root, _ = read_project(name)
     if (root / "site/global.php").exists():
         raise ValueError("WoltLab-Dateien sind bereits eingerichtet. Bei einer unterbrochenen Einrichtung zuerst Diagnose und Sicherung verwenden.")
@@ -881,21 +1175,21 @@ def _install_woltlab(name: str) -> str:
         raise ValueError("Das WoltLab-Installationsarchiv fehlt. Erstelle das Projekt erneut und lade dabei ein gültiges Suite-Archiv.")
     language = resolve_install_language(cfg.get("installation_language"))
     values = parse_env(secret)
-    if profile_for(cfg["suite_version"]).get("requires_https") and not cfg.get("tls_enabled"):
+    if (cfg["https_port"] == STANDARD_HTTPS_PORT or profile_for(cfg["suite_version"]).get("requires_https")) and not cfg.get("tls_enabled"):
         write_install_state(root, "running", "Lokales HTTPS-Zertifikat einrichten")
-        local_tls(name, True, confirmed=True)
+        _local_tls(name, True, confirmed=True)
         cfg, root, secret = read_project(name)
         values = parse_env(secret)
     runtime = "Apache mit PHP" if cfg.get("webserver") == "apache" else "Nginx und PHP-FPM"
     write_install_state(root, "running", f"{runtime} bauen und starten – beim ersten Mal kann das mehrere Minuten dauern")
-    start_output = action(name, "start", "up", "-d", "--wait", "--wait-timeout", "180")
+    start_output = _project_action(name, "start", "up", "-d", "--wait", "--wait-timeout", "180")
     cfg, root, secret = read_project(name)
     values = parse_env(secret)
     public_base = cfg["url"].rstrip("/") + "/"
     port = cfg["https_port"] if cfg.get("tls_enabled") else cfg["http_port"]
     scheme = "https" if cfg.get("tls_enabled") else "http"
     expected_host = cfg.get("domain", "127.0.0.1")
-    host_header = f"{expected_host}:{port}"
+    host_header = https_authority(expected_host, port) if scheme == "https" else f"{expected_host}:{port}"
     # Docker publishes these local ports on IPv4 loopback. Some libc resolvers
     # return ::1 first for *.localhost, where nothing is listening. Keep the
     # project's hostname in URLs (and thus cookie scope), but dial IPv4 below.
@@ -907,6 +1201,7 @@ def _install_woltlab(name: str) -> str:
         urllib.request.HTTPCookieProcessor(jar),
         _IPv4HTTPHandler(),
         _IPv4HTTPSHandler(context=context) if context else _IPv4HTTPSHandler(),
+        _SetupOriginHandler(base),
     )
     token = os.urandom(16).hex()
     install_stage = "Vorbereitung"
@@ -974,46 +1269,26 @@ def _install_woltlab(name: str) -> str:
                 # WCFSetup only renders the ACP package-queue page. The browser
                 # normally runs this JavaScript queue to install com.woltlab.wcf;
                 # complete the same authenticated AJAX requests here.
-                xsrf = next((urllib.parse.unquote(cookie.value) for cookie in jar if cookie.name == "XSRF-TOKEN"), "")
-                if not xsrf:
-                    raise RuntimeError("WoltLab hat keine sichere ACP-Session für die Core-Installation erstellt.")
+                queue_id, modern = core_installation_queue(acp_page)
 
-                def install_queue(fields: dict[str, Any]) -> dict[str, Any]:
-                    endpoint = urllib.parse.urljoin(base, "acp/index.php?install-package/&t=" + urllib.parse.quote(xsrf, safe=""))
-                    request = urllib.request.Request(
-                        endpoint,
-                        data=urllib.parse.urlencode(fields).encode("utf-8"),
-                        headers={"User-Agent": "wsc-local/Workbench", "X-Requested-With": "XMLHttpRequest", "Host": host_header},
-                    )
-                    try:
-                        with opener.open(request, timeout=300) as result:
-                            payload = json.loads(result.read().decode("utf-8", "replace"))
-                    except urllib.error.URLError as exc:
-                        raise RuntimeError(f"Verbindung zur WoltLab-Core-Warteschlange fehlgeschlagen ({fields.get('step')}, {fields.get('node', 'prepare')}, {endpoint}): {exc}") from exc
-                    if isinstance(payload.get("returnValues"), dict):
-                        payload = payload["returnValues"]
-                    return payload
+                def install_queue(fields: dict[str, Any]) -> Any:
+                    xsrf = next((urllib.parse.unquote(cookie.value) for cookie in jar if cookie.name == "XSRF-TOKEN"), "")
+                    if not xsrf:
+                        raise RuntimeError("WoltLab hat keine sichere ACP-Session für die Core-Installation erstellt.")
+                    request = core_installation_request(base, host_header, fields, xsrf, modern)
+                    return read_core_installation_response(opener, request)
 
                 mark_stage("WoltLab-Core-Warteschlange vorbereiten")
-                queue_result = install_queue({"queueID": "1", "step": "prepare"})
-                queue_id = str(queue_result.get("queueID", "1"))
-                node = queue_result.get("node")
-                queue_step = queue_result.get("step")
+                queue_id, node = core_installation_result(install_queue({"queueID": queue_id, "step": "prepare"}), queue_id)
                 queue_count = 0
-                while queue_step == "install" and node:
-                    if queue_result.get("innerTemplate"):
-                        raise RuntimeError("Die WoltLab-Core-Installation benötigt eine manuelle Eingabe, die wsc-local nicht sicher ausfüllen kann.")
-                    mark_stage(f"WoltLab-Core installieren ({node})")
-                    queue_result = install_queue({"queueID": queue_id, "step": "install", "node": str(node)})
-                    queue_id = str(queue_result.get("queueID", queue_id))
-                    node = queue_result.get("node")
-                    queue_step = queue_result.get("step")
+                while node is not None:
                     queue_count += 1
                     if queue_count > 800:
                         raise RuntimeError("WoltLab hat ungewöhnlich viele Core-Installationsschritte angefordert; der Vorgang wurde sicher beendet.")
-                if queue_step != "success":
-                    detail = json.dumps(queue_result, ensure_ascii=False)[:500]
-                    raise RuntimeError(f"WoltLab konnte das Core-Paket nicht fertig installieren (Schritt: {queue_step or 'unbekannt'}). {detail}")
+                    mark_stage(f"WoltLab-Core installieren (Schritt {queue_count})")
+                    queue_id, node = core_installation_result(
+                        install_queue({"queueID": queue_id, "step": "install", "node": node}), queue_id
+                    )
                 # The license and mail pages are optional defaults for a new
                 # core-only local project. Complete WoltLab's own setup state
                 # through its OptionAction; license credentials remain unset
@@ -1086,6 +1361,7 @@ def _install_woltlab(name: str) -> str:
                 login_opener = urllib.request.build_opener(
                     urllib.request.ProxyHandler({}), urllib.request.HTTPCookieProcessor(login_jar),
                     _IPv4HTTPHandler(), _IPv4HTTPSHandler(context=context) if context else _IPv4HTTPSHandler(),
+                    _SetupOriginHandler(base),
                 )
                 login_url = urllib.parse.urljoin(base, "acp/")
                 with login_opener.open(local_request(login_url), timeout=45) as login_response:
@@ -1183,8 +1459,12 @@ def project_status(name: str) -> dict[str, Any]:
     web_row = next((row for row in rows if row.get("Service") == "web"), {})
     running = web_row.get("State") == "running"
     publishers = web_row.get("Publishers", [])
-    published = {int(item["TargetPort"]): int(item["PublishedPort"]) for item in publishers if item.get("URL") == "127.0.0.1" and item.get("PublishedPort")}
-    port_mismatch = running and any(published.get(target) != expected for target, expected in ((80, cfg["http_port"]), (443, cfg["https_port"])))
+    published = {
+        (item.get("URL"), int(item["TargetPort"]), int(item["PublishedPort"]))
+        for item in publishers if item.get("PublishedPort")
+    }
+    expected = {("127.0.0.1", 80, cfg["http_port"]), (https_bind_address(cfg), 443, cfg["https_port"])}
+    port_mismatch = running and not expected.issubset(published)
     status_error = "Docker veröffentlicht noch alte Ports. Klicke auf „Ports korrigieren & neu starten“." if port_mismatch else ""
     files_available = (root / "site/global.php").exists()
     state_file = root / "installation-state.json"
@@ -1201,6 +1481,7 @@ def set_buffer_pool(name: str, mib: int) -> str:
     """Store the buffer pool and recreate a running database without starting a stopped one."""
     mib = buffer_pool_mib({"buffer_pool_mib": mib})
     cfg, root, _ = read_project(name)
+    checked_database_profile(cfg)
     current = buffer_pool_mib(cfg)
     if current == mib:
         return f"Der Buffer Pool bleibt bei {mib} MiB."
@@ -1255,9 +1536,31 @@ def buffer_pool_system_check() -> dict[str, str]:
     return {"id": "buffer-pool", "label": label, "status": "ready", "detail": "Alle Projekte nutzen mehr als 128 MiB. WoltLab bewertet das als empfohlen.", "help": ""}
 
 
+def docker_network_hint(output: str) -> str:
+    diagnostic = output.casefold()
+    if "all predefined address pools have been fully subnetted" in diagnostic:
+        return "Docker hat im Standard-Adresspool keine freien Subnetze. Prüfe die Docker-Netze und versuche es danach mit demselben Projekt erneut."
+    if "pool overlaps with other one on this address space" in diagnostic:
+        return "Das Docker-Subnetz überschneidet sich mit einem vorhandenen Netz. Prüfe die Adressbereiche und versuche es danach mit demselben Projekt erneut."
+    return ""
+
+
 def action(name: str, command: str, *args: str) -> str:
-    if args[:2] == ("up", "-d"):
+    if command == "start":
+        _, root, _ = read_project(name)
+        with https_binding_lock(root):
+            return _project_action(name, command, *args)
+    return _project_action(name, command, *args)
+
+
+def _project_action(name: str, command: str, *args: str) -> str:
+    starting = args[:2] == ("up", "-d")
+    fixed_https_port = False
+    if starting:
         cfg, root, _ = read_project(name)
+        checked_database_profile(cfg)
+        require_finished_core_zip_import(root)
+        fixed_https_port = cfg.get("https_port") == STANDARD_HTTPS_PORT
         if not cfg.get("browser_gate_token"):
             cfg["browser_gate_token"] = os.urandom(16).hex()
             (root / "wsc-local.json").write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -1270,14 +1573,24 @@ def action(name: str, command: str, *args: str) -> str:
             args = (*args, "--force-recreate", "web")
     result = compose(name, *args)
     output = (result.stdout + result.stderr).strip()
+    plain_output = re.sub(r"\x1b\[[0-9;]*m", "", output)
+    hint = docker_network_hint(plain_output) if result.returncode and starting else ""
     # Ports can become occupied between project creation and first start.
     # Recover automatically and keep the project's files and database intact.
-    if result.returncode and args[:2] == ("up", "-d") and re.search(r"address already in use|port is already allocated|bind: address", output, re.I):
+    port_conflict = (
+        result.returncode != 0
+        and starting
+        and re.search(r"address already in use|port is already allocated|bind: address", plain_output, re.I) is not None
+    )
+    if port_conflict and not fixed_https_port and not hint:
+        cfg, root, secret = read_project(name)
         stopped = compose(name, "down", "--remove-orphans")
         if stopped.returncode:
             raise RuntimeError("Der belegte Port wurde erkannt, aber Docker konnte die teilweise gestarteten Container nicht sauber anhalten. Bitte unter „Prüfen“ die Docker-Logs ansehen.\n\n" + (stopped.stderr or stopped.stdout).strip())
-        cfg, root, secret = read_project(name)
-        env = dict(line.split("=", 1) for line in secret.read_text(encoding="utf-8").splitlines() if "=" in line)
+        config_path = root / "wsc-local.json"
+        previous_config = config_path.read_bytes()
+        previous_environment = secret.read_text(encoding="utf-8")
+        env = dict(line.split("=", 1) for line in previous_environment.splitlines() if "=" in line)
         old_ports = {int(env[key]) for key in ("HTTP_PORT", "HTTPS_PORT", "MAIL_PORT") if key in env}
         tried = set(old_ports)
         last_output = output
@@ -1291,7 +1604,7 @@ def action(name: str, command: str, *args: str) -> str:
             secret.chmod(0o600)
             cfg.update(http_port=candidate, https_port=candidate + 1, mail_port=candidate + 2)
             cfg["url"] = f"https://{cfg.get('domain', f'{name}.localhost')}:{candidate + 1}" if cfg.get("tls_enabled") else f"http://127.0.0.1:{candidate}"
-            (root / "wsc-local.json").write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            config_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
             # A failed bind can leave a Created container with the old port mapping.
             # Remove it explicitly, then force Compose to build a fresh container.
@@ -1302,18 +1615,33 @@ def action(name: str, command: str, *args: str) -> str:
             last_output = (result.stdout + result.stderr).strip()
             if result.returncode == 0:
                 return f"Ein anderer Dienst hat den bisherigen Port belegt. Ich habe freie Ports eingerichtet und das Projekt gestartet.\nAdresse: {cfg['url']}\n{last_output}".strip()
+            last_plain_output = re.sub(r"\x1b\[[0-9;]*m", "", last_output)
+            hint = docker_network_hint(last_plain_output)
+            if hint:
+                # The network failure cannot be resolved by selecting another port.
+                secret.write_text(previous_environment, encoding="utf-8")
+                config_path.write_bytes(previous_config)
+                output += "\n" + last_output
+                plain_output += "\n" + last_plain_output
+                break
             if not re.search(r"address already in use|port is already allocated|bind: address", last_output, re.I):
                 break
             compose(name, "down", "--remove-orphans")
-        raise RuntimeError("Der bisherige Port war belegt. Ich habe die Container mit neuen Ports bis zu achtmal sauber neu erstellt, Docker konnte aber weiterhin keinen Port binden. Öffne „Prüfen“ und kontrolliere, ob Docker Desktop/Engine erreichbar ist.\n\n" + last_output)
+        if not hint:
+            raise RuntimeError("Der bisherige Port war belegt. Ich habe die Container mit neuen Ports bis zu achtmal sauber neu erstellt, Docker konnte aber weiterhin keinen Port binden. Öffne „Prüfen“ und kontrolliere, ob Docker Desktop/Engine erreichbar ist.\n\n" + last_output)
     if result.returncode:
         _, root, _ = read_project(name)
         log_dir = root / "logs"
         log_dir.mkdir(exist_ok=True)
-        (log_dir / "runtime.log").write_text(output, encoding="utf-8")
-        detail = re.sub(r"\x1b\[[0-9;]*m", "", output)[-2200:]
-        raise RuntimeError(f"Docker konnte den Vorgang „{command}“ nicht abschließen. Das vollständige Protokoll liegt unter {log_dir / 'runtime.log'}.\n{detail}")
-    if args[:2] == ("up", "-d"):
+        log_path = log_dir / "runtime.log"
+        log_path.write_text(output, encoding="utf-8")
+        if port_conflict and not hint:
+            hint = "Ein lokaler Projektport ist belegt. Projekte mit HTTPS auf Port 443 behalten ihre Portzuordnung."
+        detail = plain_output[-2200:]
+        if hint:
+            raise RuntimeError(f"{hint}\nruntime.log: {log_path}\n{detail}")
+        raise RuntimeError(f"Docker konnte den Vorgang „{command}“ nicht abschließen. Das vollständige Protokoll liegt unter {log_path}.\n{detail}")
+    if starting:
         _, root, _ = read_project(name)
         (root / "logs/runtime.log").unlink(missing_ok=True)
     return output or f"{command}: fertig"
@@ -1321,6 +1649,7 @@ def action(name: str, command: str, *args: str) -> str:
 
 def remove_project(name: str, confirmed: bool = False) -> str:
     cfg, root, secret = read_project(name)
+    checked_database_profile(cfg)
     if not confirmed:
         if not sys.stdin.isatty():
             raise ValueError(f"Entfernen löscht Projektdateien, Datenbank und lokale Zugangsdaten. Bitte mit 'wsc remove {name} --yes' ausdrücklich bestätigen.")
@@ -1339,7 +1668,7 @@ def remove_project(name: str, confirmed: bool = False) -> str:
         # Database containers commonly create bind-mounted files as UID 999.
         # Use the already-downloaded database image as a temporary root helper
         # so uninstall works without asking the user to repair permissions.
-        helper_image = "mysql:8.0" if cfg.get("database") == "mysql8" else "mariadb:10.11"
+        helper_image = DATABASE_IMAGES[checked_database_profile(cfg)]
         helper = subprocess.run(
             ["docker", "run", "--rm", "--user", "0:0", "--volume", f"{root}:/cleanup", helper_image, "sh", "-c", "chmod -R a+rwX /cleanup"],
             capture_output=True, text=True, timeout=120, check=False,
@@ -1399,10 +1728,7 @@ def doctor(name: str) -> str:
         if php.returncode == 0:
             try:
                 info = json.loads(php.stdout)
-                actual = tuple(int(x) for x in info["version"].split(".")[:3])
-                minimum = tuple(int(x) for x in profile["php_min"].split("."))
-                maximum = tuple(int(x) for x in profile["php_max"].split(".") + ["999"] if x.isdigit())
-                if actual < minimum or actual > maximum:
+                if not php_version_supported(info["version"], profile):
                     issues.append(f"PHP {info['version']} liegt außerhalb des WSC-{cfg['suite_version']}-Profils.")
                 if info.get("bits") != 64:
                     issues.append("WoltLab benötigt eine 64-Bit-PHP-Laufzeit.")
@@ -1592,7 +1918,65 @@ def recovery_remove(name: str, confirmed: bool = False) -> str:
     return "Recovery-Datei und gegebenenfalls die offizielle Authentifizierungsdatei entfernt. Prüfe zusätzlich im Browser, dass /wsc-recovery.php nicht mehr erreichbar ist."
 
 
+def configure_standard_https(name: str, address: str) -> str:
+    """Reserve a dedicated loopback address before installing WoltLab."""
+    address = https_bind_address({"https_bind_address": address})
+    if address == "127.0.0.1":
+        raise ValueError("Für die Standardadresse beim Anlegen --standard-https verwenden.")
+    _, root, _ = read_project(name)
+    with project_write_lock(PROJECTS / ".standard-https.lock", "Die HTTPS-Portreservierung wird bereits geprüft."):
+        with (
+            https_binding_lock(root),
+            project_write_lock(root / CORE_ZIP_IMPORT_LOCK, "Für dieses Projekt läuft ein Core-Import oder eine Installation."),
+        ):
+            require_finished_core_zip_import(root)
+            cfg, _, secret = read_project(name)
+            status = project_status(name)
+            if ((root / "site/global.php").exists() or cfg.get("tls_enabled") or status["running"]
+                or any(service["state"] in {"running", "restarting", "paused"} for service in status.get("services", []))):
+                raise ValueError("Eine zusätzliche HTTPS-Adresse ist nur vor der Einrichtung eines gestoppten Projekts möglich.")
+            for other in project_names():
+                if other == name:
+                    continue
+                other_cfg, _, _ = read_project(other)
+                if other_cfg["https_port"] == STANDARD_HTTPS_PORT and https_bind_address(other_cfg) == address:
+                    raise ValueError("HTTPS-Port 443 ist an dieser Loopback-Adresse bereits reserviert.")
+            if port_taken(STANDARD_HTTPS_PORT, address):
+                raise ValueError("HTTPS-Port 443 ist an dieser Loopback-Adresse belegt.")
+
+            # Set the instance-owned HTTPS port only. HTTP and Mail keep their bindings.
+            previous_env = secret.read_text(encoding="utf-8")
+            content, replaced = re.subn(r"^HTTPS_PORT=\d+$", f"HTTPS_PORT={STANDARD_HTTPS_PORT}", previous_env, flags=re.M)
+            if replaced != 1:
+                raise ValueError("Die lokale HTTPS-Portkonfiguration ist unvollständig.")
+            previous_cfg = dict(cfg)
+            cfg.update(https_port=STANDARD_HTTPS_PORT, https_bind_address=address)
+            compose_file = root / "compose.yaml"
+            previous_compose = compose_file.read_bytes()
+            updated_compose = compose_text(root, cfg)
+            try:
+                secret.write_text(content, encoding="utf-8")
+                _write_project_config(root, cfg)
+                compose_file.write_text(updated_compose, encoding="utf-8")
+            except OSError:
+                secret.write_text(previous_env, encoding="utf-8")
+                _write_project_config(root, previous_cfg)
+                compose_file.write_bytes(previous_compose)
+                raise
+    return f"HTTPS-Port 443 für '{name}' reserviert: https://{address}/"
+
+
+def https_authority(domain: str, port: int) -> str:
+    return domain if port == STANDARD_HTTPS_PORT else f"{domain}:{port}"
+
+
 def local_tls(name: str, enable: bool, confirmed: bool = False) -> str:
+    _, root, _ = read_project(name)
+    with https_binding_lock(root):
+        return _local_tls(name, enable, confirmed)
+
+
+def _local_tls(name: str, enable: bool, confirmed: bool) -> str:
     cfg, root, _ = read_project(name)
     if not cfg.get("browser_gate_token"):
         cfg["browser_gate_token"] = os.urandom(16).hex()
@@ -1611,7 +1995,8 @@ def local_tls(name: str, enable: bool, confirmed: bool = False) -> str:
         if not mkcert:
             raise ValueError("mkcert ist nicht installiert. Anleitung: https://github.com/FiloSottile/mkcert")
         tls_env = tls_environment()
-        domain = f"{name}.localhost"
+        address = https_bind_address(cfg)
+        domain = f"{name}.localhost" if address == "127.0.0.1" else address
         ca = subprocess.run([mkcert, "-install"], capture_output=True, text=True, check=False, env=tls_env)
         if ca.returncode:
             raise RuntimeError("mkcert konnte das lokale CA-Zertifikat nicht einrichten. " + (ca.stderr or ca.stdout).strip())
@@ -1679,7 +2064,7 @@ server {{
         config_path.write_text(content.rstrip() + server, encoding="utf-8")
         cfg["tls_enabled"] = True
         cfg["domain"] = domain
-        cfg["url"] = f"https://{domain}:{cfg['https_port']}"
+        cfg["url"] = f"https://{https_authority(domain, cfg['https_port'])}"
     else:
         if not cfg.get("tls_enabled"):
             return "TLS war für dieses Projekt nicht eingerichtet."
@@ -1728,26 +2113,78 @@ def redact_export_database_config(site: Path) -> None:
     config.write_text(content, encoding="utf-8")
 
 
+def copy_snapshot_file(source: str | Path, destination: str | Path) -> str:
+    if sys.platform == "linux" and stat.S_ISREG(Path(source).stat().st_mode):
+        import fcntl
+
+        # Older supported Python releases do not expose the Linux FICLONE constant.
+        clone_request = getattr(fcntl, "FICLONE", 0x40049409)
+        with Path(source).open("rb") as original, Path(destination).open("xb") as copy:
+            try:
+                fcntl.ioctl(copy.fileno(), clone_request, original.fileno())
+            except OSError as error:
+                if error.errno not in {errno.EXDEV, errno.EINVAL, errno.ENOTTY, errno.EOPNOTSUPP, errno.ENOSYS}:
+                    raise
+            else:
+                shutil.copystat(source, destination)
+                return os.fspath(destination)
+    return os.fspath(shutil.copy2(source, destination))
+
+
+def snapshot_site_bytes(site: Path, ignore) -> int:
+    """Estimate the logical bytes of files that a full copy would include."""
+    total = 0
+    entries = list(site.iterdir())
+    excluded = set(ignore(os.fspath(site), [entry.name for entry in entries]))
+    for entry in entries:
+        if entry.name in excluded:
+            continue
+        info = entry.stat()
+        if stat.S_ISDIR(info.st_mode):
+            total += snapshot_site_bytes(entry, ignore)
+        else:
+            total += info.st_size
+    return total
+
+
+def backup_stack_running(status: dict[str, Any]) -> bool:
+    """Only stop and restart a stack whose current state can be reproduced."""
+    services = status.get("services", [])
+    active = {item["name"] for item in services if item["state"] == "running"}
+    expected = {"web", "database"}
+    if status.get("webserver") == "nginx-php-fpm":
+        expected.add("php")
+    transitional = any(item["state"] not in {"running", "exited", "created"} for item in services)
+    if transitional or (active and active != expected):
+        raise ValueError("Das Projekt läuft nur teilweise oder mit Zusatzdiensten. Stoppe den Mail-Testdienst und starte oder stoppe das Projekt vollständig.")
+    return status["running"]
+
+
 def snapshot(name: str, export: bool = False) -> Path:
     cfg, root, _ = read_project(name)
+    profile = checked_database_profile(cfg)
     status = project_status(name)
     if not status.get("files_available"):
         raise ValueError("WSC-Dateien fehlen. Für einen vollständigen Stand muss site/global.php vorhanden sein.")
-    was_running = status["running"]
-    if was_running:
-        action(name, "stop", "stop", "--timeout", "60")
+    was_running = backup_stack_running(status)
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     target = root / "exports" / f"{name}-{stamp}.tar.gz" if export else root / "snapshots" / f"{stamp}"
     target.parent.mkdir(parents=True, exist_ok=True)
+    ignore_site = shutil.ignore_patterns(
+        "wsc-local-check.html", "wsc-local-browser-check.php", "wsc-recovery.php",
+        "wsc-recovery-auth.php", "wsc-local-acp-*.php",
+    )
     work = Path(tempfile.mkdtemp(prefix="wsc-snapshot-"))
+    target_owned = False
+    backup_verified = False
     try:
+        if was_running:
+            action(name, "stop", "stop", "--timeout", "60")
         database = work / "database.sql"
         up = compose(name, "up", "-d", "--wait", "database")
         if up.returncode:
             raise RuntimeError(up.stderr.strip() or "Datenbank konnte nicht gestartet werden.")
-        db_prefix = "mysql" if cfg.get("database") == "mysql8" else "mariadb"
-        root_var = "MYSQL_ROOT_PASSWORD" if db_prefix == "mysql" else "MARIADB_ROOT_PASSWORD"
-        database_var = "MYSQL_DATABASE" if db_prefix == "mysql" else "MARIADB_DATABASE"
+        db_prefix, root_var, database_var = _database_client(cfg)
         dump_binary = "mysqldump" if db_prefix == "mysql" else "mariadb-dump"
         dump = compose(name, "exec", "-T", "database", "sh", "-lc", f'{dump_binary} -uroot -p"${root_var}" --default-character-set=utf8mb4 --hex-blob --single-transaction --routines --triggers "${database_var}"')
         if dump.returncode or not dump.stdout.strip():
@@ -1755,10 +2192,12 @@ def snapshot(name: str, export: bool = False) -> Path:
         database.write_text(dump.stdout, encoding="utf-8")
         if export:
             export_site = work / "site"
-            shutil.copytree(root / "site", export_site, ignore=shutil.ignore_patterns("wsc-local-check.html", "wsc-local-browser-check.php", "wsc-recovery.php", "wsc-recovery-auth.php", "wsc-local-acp-*.php"))
+            shutil.copytree(root / "site", export_site, ignore=ignore_site)
             redact_export_database_config(export_site)
-            manifest = {"schema": 1, "project": name, "created_at": datetime.now(timezone.utc).isoformat(), "files_sha256": tree_hash(export_site), "database_sha256": file_hash(database), "suite_version": cfg["suite_version"], "php_version": cfg["php_version"]}
+            manifest = {"schema": 1, "project": name, "created_at": datetime.now(timezone.utc).isoformat(), "files_sha256": tree_hash(export_site), "database_sha256": file_hash(database), "database": profile, "suite_version": cfg["suite_version"], "php_version": cfg["php_version"]}
             (work / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+            target.touch(exist_ok=False)
+            target_owned = True
             with tarfile.open(target, "w:gz") as archive:
                 archive.add(export_site, arcname="site")
                 archive.add(database, arcname="database.sql")
@@ -1794,24 +2233,42 @@ WoltLab-Handbuch (eigene Anleitung und Quellen):
                 raise RuntimeError("Server-Export ist leer oder unvollständig.")
         else:
             target.mkdir()
-            shutil.copytree(root / "site", target / "site", ignore=shutil.ignore_patterns("wsc-local-check.html", "wsc-local-browser-check.php", "wsc-recovery.php", "wsc-recovery-auth.php", "wsc-local-acp-*.php"))
+            target_owned = True
+            try:
+                full_copy_bytes = snapshot_site_bytes(root / "site", ignore_site) + database.stat().st_size
+                free_bytes = shutil.disk_usage(target).free
+            except OSError:
+                estimate = "Snapshot-Speicherschätzung nicht verfügbar."
+            else:
+                estimate = (f"Snapshot ohne Copy-on-Write (geschätzt): {full_copy_bytes / 1024**2:.1f} MiB. "
+                            f"Am Ziel frei: {free_bytes / 1024**2:.1f} MiB.")
+            print(estimate, file=sys.stderr, flush=True)
+            shutil.copytree(root / "site", target / "site", ignore=ignore_site, copy_function=copy_snapshot_file)
             shutil.copy2(database, target / "database.sql")
-            meta = {"schema": 1, "project": name, "created_at": datetime.now(timezone.utc).isoformat(), "files_sha256": tree_hash(target / "site"), "database_sha256": file_hash(database), "suite_version": cfg["suite_version"], "php_version": cfg["php_version"]}
+            meta = {"schema": 1, "project": name, "created_at": datetime.now(timezone.utc).isoformat(), "files_sha256": tree_hash(target / "site"), "database_sha256": file_hash(database), "database": profile, "suite_version": cfg["suite_version"], "php_version": cfg["php_version"]}
             (target / "manifest.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
             if file_hash(target / "database.sql") != meta["database_sha256"] or tree_hash(target / "site") != meta["files_sha256"]:
                 raise RuntimeError("Snapshot-Prüfsumme stimmt nicht; Snapshot wird verworfen.")
+        backup_verified = True
     except Exception:
-        if target.is_dir():
-            shutil.rmtree(target, ignore_errors=True)
-        elif target.exists():
-            target.unlink()
+        if target_owned:
+            if export:
+                target.unlink(missing_ok=True)
+            else:
+                shutil.rmtree(target, ignore_errors=True)
         raise
     finally:
         shutil.rmtree(work, ignore_errors=True)
-        if was_running:
-            action(name, "start", "up", "-d")
-        else:
-            action(name, "stop", "down")
+        try:
+            if was_running:
+                action(name, "start", "up", "-d")
+            else:
+                action(name, "stop", "stop", "--timeout", "60", "database")
+        except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired) as exc:
+            status_error = f"Der vorherige Projektzustand konnte nicht wiederhergestellt werden.\n{exc}"
+            if backup_verified:
+                raise RuntimeError(f"Sicherung erstellt: {target}\n{status_error}") from exc
+            print(status_error, file=sys.stderr)
     return target
 
 
@@ -1857,15 +2314,22 @@ def align_database_config(site: Path, secret: Path) -> bool:
 
 def restore(name: str, archive: Path, yes: bool = False) -> str:
     cfg, root, secret = read_project(name)
+    checked_database_profile(cfg)
     if not yes:
         if not sys.stdin.isatty():
             raise ValueError("Restore überschreibt Dateien und Datenbank. Interaktiv bestätigen oder --yes angeben.")
         answer = input(f"Restore für '{name}' überschreibt aktuelle Dateien und Datenbank. Fortfahren? [ja/NEIN] ")
         if answer.strip().lower() != "ja":
             return "Abgebrochen."
+    require_finished_core_zip_import(root)
     if archive.is_dir():
         snap = archive
         manifest = json.loads((snap / "manifest.json").read_text(encoding="utf-8"))
+        # Older directory snapshots may omit these fields. Never ignore a declared mismatch.
+        if manifest.get("suite_version", cfg["suite_version"]) != cfg["suite_version"]:
+            raise ValueError("Snapshot und Zielprojekt verwenden unterschiedliche WSC-Hauptversionen.")
+        if "database" in manifest and manifest["database"] != checked_database_profile(cfg):
+            raise ValueError("Snapshot und Zielprojekt verwenden verschiedene Datenbankprofile.")
         if file_hash(snap / "database.sql") != manifest["database_sha256"] or tree_hash(snap / "site") != manifest["files_sha256"]:
             raise ValueError("Snapshot-Prüfung fehlgeschlagen; Dateien oder Dump sind verändert/unvollständig.")
         site = snap / "site"
@@ -1898,27 +2362,33 @@ def restore(name: str, archive: Path, yes: bool = False) -> str:
         except Exception:
             shutil.rmtree(work, ignore_errors=True)
             raise
-    was_running = project_status(name)["running"]
     restored = False
+    stop_attempted = False
+    staging = None
     try:
+        sql_text = dump.read_text(encoding="utf-8")
+        was_running = backup_stack_running(project_status(name))
         if (root / "site/global.php").is_file():
             safety_copy = snapshot(name)
             print(f"Sicherung vor Restore: {safety_copy}")
-        action(name, "stop", "down")
-        replacement = root / ".site-restore"
-        shutil.rmtree(replacement, ignore_errors=True)
-        shutil.copytree(site, replacement)
+        staging = Path(tempfile.mkdtemp(prefix=".wsc-restore-", dir=root))
+        replacement = staging / "site"
+        shutil.copytree(site, replacement, copy_function=copy_snapshot_file)
         config_updated = align_database_config(replacement, secret)
-        action(name, "start database", "up", "-d", "--wait", "database")
-        db_client = "mysql" if cfg.get("database") == "mysql8" else "mariadb"
-        root_var = "MYSQL_ROOT_PASSWORD" if db_client == "mysql" else "MARIADB_ROOT_PASSWORD"
-        database_var = "MYSQL_DATABASE" if db_client == "mysql" else "MARIADB_DATABASE"
+        # A restore only needs stopped services. Removing the Compose network
+        # would require allocating a subnet before the database could be started.
+        stop_attempted = True
+        action(name, "stop", "stop", "--timeout", "60")
+        database = compose(name, "up", "-d", "--wait", "database")
+        if database.returncode:
+            raise RuntimeError(database.stderr.strip() or "Datenbank konnte für den Restore nicht gestartet werden.")
+        db_client, root_var, database_var = _database_client(cfg)
         drop_command = f'{db_client} -uroot -p"${root_var}" -e "DROP DATABASE IF EXISTS woltlab; CREATE DATABASE woltlab;"'
         proc = compose(name, "exec", "-T", "database", "sh", "-lc", drop_command, timeout=900)
         if proc.returncode:
             raise RuntimeError("Datenbank konnte für den Restore nicht vorbereitet werden: " + proc.stderr.strip())
         import_command = f'{db_client} -uroot -p"${root_var}" "${database_var}"'
-        sql = compose(name, "exec", "-T", "database", "sh", "-lc", import_command, input_text=dump.read_text(encoding="utf-8"), timeout=900)
+        sql = compose(name, "exec", "-T", "database", "sh", "-lc", import_command, input_text=sql_text, timeout=900)
         if sql.returncode:
             raise RuntimeError("Datenbank-Restore fehlgeschlagen: " + sql.stderr.strip() + (f" Die vorherige Sicherung liegt unter {safety_copy}." if 'safety_copy' in locals() else ""))
         old = root / ".site-before-restore"
@@ -1941,14 +2411,19 @@ def restore(name: str, archive: Path, yes: bool = False) -> str:
             message += " Prüfe config.inc.php und Datenbankzugangsdaten; automatische Anpassung war mit diesem Dateiformat nicht möglich."
         return message
     finally:
+        if staging is not None:
+            shutil.rmtree(staging, ignore_errors=True)
         if 'work' in locals():
             shutil.rmtree(work, ignore_errors=True)
         if restored and was_running:
             action(name, "start", "up", "-d")
-        elif not restored:
-            action(name, "cleanup", "down")
-        else:
-            action(name, "cleanup", "down")
+        elif stop_attempted:
+            try:
+                action(name, "stop", "stop", "--timeout", "60")
+            except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired) as exc:
+                if restored:
+                    raise
+                print(f"Projekt konnte nach fehlgeschlagenem Restore nicht angehalten werden: {exc}", file=sys.stderr)
 
 
 def parse_env(path: Path) -> dict[str, str]:
@@ -1965,10 +2440,10 @@ def import_legacy(source: Path, name: str) -> str:
         suite = "6.2"
     old_compose = (source / "docker-compose.yml").read_text(encoding="utf-8", errors="ignore") if (source / "docker-compose.yml").is_file() else ""
     old_dockerfile = (source / "Dockerfile").read_text(encoding="utf-8", errors="ignore") if (source / "Dockerfile").is_file() else ""
-    database = "mysql8" if re.search(r"image:\s*mysql(?::|\s)", old_compose) else "mariadb"
+    database = database_from_compose(old_compose)
     webserver = "apache" if "apache" in old_dockerfile.lower() else "nginx-php-fpm"
     args = argparse.Namespace(name=name, suite=suite, php=None, legacy_ack=True, experimental_ack=True, port=None, zip=None, download_core=False, version="6.2.8", sha256=None, database=database, webserver=webserver)
-    msg = create_project(args)
+    msg = create_project(args, preserve_database_profile=True)
     _, dest, _ = read_project(name)
     shutil.copytree(source / "woltlab", dest / "site", dirs_exist_ok=True)
     old_snaps = source / "snapshots"
@@ -2002,7 +2477,7 @@ def import_bundle(source: Path, name: str) -> str:
     if pool not in BUFFER_POOL_SIZES:
         pool = 128
     create_args = argparse.Namespace(name=name, suite=cfg["suite_version"], php=cfg.get("php_version"), legacy_ack=True, experimental_ack=True, port=None, zip=None, download_core=False, version="6.2.8", sha256=None, database=cfg.get("database", "mariadb"), webserver=cfg.get("webserver", "nginx-php-fpm"), buffer_pool=pool)
-    create_project(create_args)
+    create_project(create_args, preserve_database_profile=True)
     return restore(name, source, yes=True)
 
 
@@ -2024,10 +2499,10 @@ def import_legacy_snapshot(source: Path, name: str) -> str:
             raise ValueError(f"WSC-Profil '{suite}' wird nicht unterstützt.")
         legacy_compose = (legacy_root / "docker-compose.yml").read_text(encoding="utf-8", errors="ignore") if (legacy_root / "docker-compose.yml").is_file() else ""
         legacy_dockerfile = (legacy_root / "Dockerfile").read_text(encoding="utf-8", errors="ignore") if (legacy_root / "Dockerfile").is_file() else ""
-        database = "mysql8" if re.search(r"image:\s*mysql(?::|\s)", legacy_compose) else "mariadb"
+        database = database_from_compose(legacy_compose)
         webserver = "apache" if "apache" in legacy_dockerfile.lower() else "nginx-php-fpm"
         create_args = argparse.Namespace(name=name, suite=suite, php=None, legacy_ack=True, experimental_ack=True, port=None, zip=None, download_core=False, version="6.2.8", sha256=None, database=database, webserver=webserver)
-        create_project(create_args)
+        create_project(create_args, preserve_database_profile=True)
         _, target_root, _ = read_project(name)
     work = Path(tempfile.mkdtemp(prefix="wsc-legacy-snapshot-"))
     try:
@@ -2060,7 +2535,7 @@ def import_legacy_snapshot(source: Path, name: str) -> str:
 
 
 def _database_client(cfg: dict[str, Any]) -> tuple[str, str, str]:
-    mysql = cfg.get("database") == "mysql8"
+    mysql = checked_database_profile(cfg) in {"mysql8", "mysql84"}
     client = "mysql" if mysql else "mariadb"
     root_var = "MYSQL_ROOT_PASSWORD" if mysql else "MARIADB_ROOT_PASSWORD"
     database_var = "MYSQL_DATABASE" if mysql else "MARIADB_DATABASE"
@@ -2229,7 +2704,8 @@ def parser() -> argparse.ArgumentParser:
     update.add_argument("--yes", action="store_true", help="Angezeigtes Update ohne Rückfrage installieren")
     update.add_argument("--json", action="store_true", help="Update-Plan als JSON ausgeben")
     c = sub.add_parser("create", help="Neues WoltLab-Projekt anlegen")
-    c.add_argument("name"); c.add_argument("--suite", default="6.2"); c.add_argument("--php"); c.add_argument("--database", choices=("mariadb", "mysql8"), default=None); c.add_argument("--webserver", choices=("nginx-php-fpm", "apache"), default=None); c.add_argument("--buffer-pool", dest="buffer_pool", type=int, choices=BUFFER_POOL_SIZES, default=128); c.add_argument("--profile"); c.add_argument("--port", type=int); c.add_argument("--zip"); c.add_argument("--download-core", action="store_true"); c.add_argument("--version"); c.add_argument("--sha256"); c.add_argument("--legacy", dest="legacy_ack", action="store_true"); c.add_argument("--experimental", dest="experimental_ack", action="store_true", help="inoffizielles Entwicklungsprofil ausdrücklich bestätigen")
+    c.add_argument("name"); c.add_argument("--suite", default="6.2"); c.add_argument("--php"); c.add_argument("--database", choices=DATABASE_PROFILES, default=None); c.add_argument("--webserver", choices=("nginx-php-fpm", "apache"), default=None); c.add_argument("--buffer-pool", dest="buffer_pool", type=int, choices=BUFFER_POOL_SIZES, default=128); c.add_argument("--profile"); c.add_argument("--port", type=int); c.add_argument("--zip"); c.add_argument("--download-core", action="store_true"); c.add_argument("--version"); c.add_argument("--sha256"); c.add_argument("--legacy", dest="legacy_ack", action="store_true"); c.add_argument("--experimental", dest="experimental_ack", action="store_true", help="inoffizielles Entwicklungsprofil ausdrücklich bestätigen")
+    c.add_argument("--standard-https", action="store_true", help="HTTPS auf dem lokalen Standardport 443 ohne Portzusatz in der Adresse")
     x = sub.add_parser("install", help="WoltLab automatisch einrichten"); x.add_argument("name"); x.add_argument("--language", choices=("de", "en"), help="Installationssprache; Standard: Systemsprache bzw. gespeicherte Auswahl")
     l = sub.add_parser("list", help="Projekte anzeigen")
     rm = sub.add_parser("remove", help="Projekt und lokale Daten endgültig entfernen")
@@ -2242,6 +2718,9 @@ def parser() -> argparse.ArgumentParser:
     x = sub.add_parser("buffer-pool", help="InnoDB-Buffer-Pool anzeigen oder auf 128, 256 oder 512 MiB setzen")
     x.add_argument("name"); x.add_argument("size", nargs="?", type=int, choices=BUFFER_POOL_SIZES)
     x = sub.add_parser("install-zip"); x.add_argument("name"); x.add_argument("zip")
+    x.add_argument("--sha256", help="Erwartete SHA-256 des lokalen Core-ZIP")
+    x.add_argument("--source", help="HTTPS-Repository-Adresse des Core-Quellstands")
+    x.add_argument("--source-commit", help="Vollständiger Git-Commit des Core-Quellstands")
     x = sub.add_parser("download-core"); x.add_argument("name"); x.add_argument("--version"); x.add_argument("--sha256")
     x = sub.add_parser("uploads"); x.add_argument("name"); x.add_argument("--size", required=True); x.add_argument("--apply", action="store_true"); x.add_argument("--yes", action="store_true")
     r = sub.add_parser("recovery"); rs = r.add_subparsers(dest="recovery_action", required=True)
@@ -2250,6 +2729,7 @@ def parser() -> argparse.ArgumentParser:
     x = sub.add_parser("service"); x.add_argument("name"); x.add_argument("service", choices=("mail",)); x.add_argument("action", choices=("start", "stop", "logs"))
     x = sub.add_parser("tls"); x.add_argument("name"); x.add_argument("action", choices=("enable", "disable")); x.add_argument("--yes", action="store_true")
     x = sub.add_parser("guide"); x.add_argument("name"); x.add_argument("topic", choices=("domain", "directory", "migration"))
+    x = sub.add_parser("https-address"); x.add_argument("name"); x.add_argument("address")
     x = sub.add_parser("restore"); x.add_argument("name"); x.add_argument("snapshot"); x.add_argument("--yes", action="store_true")
     x = sub.add_parser("import"); x.add_argument("source"); x.add_argument("name")
     code = sub.add_parser("code", help="Optionalen eigenen Code versionieren und mit GitHub verbinden")
@@ -2307,10 +2787,21 @@ def main(argv: list[str] | None = None) -> int:
                 print(set_buffer_pool(args.name, args.size))
         elif args.command == "export": print(f"Server-Export erstellt: {snapshot(args.name, export=True)}")
         elif args.command == "install-zip":
-            _, root, _ = read_project(args.name); install_zip(Path(args.zip).expanduser().resolve(), root / "site"); print("Core-/Paket-ZIP sicher in das Projekt entpackt.")
+            source_zip = Path(args.zip).expanduser().resolve()
+            provenance = (args.sha256, args.source, args.source_commit)
+            if any(value is not None for value in provenance):
+                if not all(provenance):
+                    raise ValueError("--sha256, --source und --source-commit müssen gemeinsam angegeben werden.")
+                print(import_core_zip(args.name, source_zip, *provenance))
+            else:
+                _, root, _ = read_project(args.name)
+                with project_write_lock(root / CORE_ZIP_IMPORT_LOCK, "Für dieses Projekt wird bereits ein ZIP importiert."):
+                    install_zip(source_zip, root / "site")
+                print("Core-/Paket-ZIP sicher in das Projekt entpackt.")
         elif args.command == "download-core": print(download_core_project(args.name, args.version, args.sha256))
         elif args.command == "uploads": print(update_upload_limits(args.name, args.size, args.apply, args.yes))
         elif args.command == "recovery": print(recovery_install(args.name, args.yes) if args.recovery_action == "install" else recovery_remove(args.name, args.yes))
+        elif args.command == "https-address": print(configure_standard_https(args.name, args.address))
         elif args.command == "tls": print(local_tls(args.name, args.action == "enable", args.yes))
         elif args.command == "service": print(service_action(args.name, args.service, args.action))
         elif args.command == "guide": print(guide(args.name, args.topic))

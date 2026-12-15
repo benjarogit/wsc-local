@@ -17,7 +17,7 @@ async function fixture(options={}){
  page.on('pageerror',e=>errors.push(e.message));page.on('dialog',d=>{errors.push('Native browser dialog: '+d.type());d.dismiss();});
  await page.route('**/api/**',async route=>{
   const req=route.request(),url=new URL(req.url());let data={};let status=200;
-  if(url.pathname==='/api/instances')data={items:removed?[]:[{name:'e2e-project',suite:'6.3',php:'8.5',webserver:'nginx-php-fpm',database:'mariadb',url:'https://e2e-project.localhost:8081',running:!options.prepared,site_ready:!options.prepared,files_available:!options.prepared,core_available:!!options.prepared,experimental:true,tls_enabled:true,recovery_enabled:recovery,installation:{state:options.prepared?'prepared':'ready'},services:[{name:'web',state:'running'},{name:'php',state:'running'},{name:'database',state:'running'}],code:options.code || {enabled:false,git_available:true,gh_available:true,gh_authenticated:false,signup_url:'https://github.com/signup',worktrees:[]}}]};
+  if(url.pathname==='/api/instances')data={items:removed?[]:[{name:'e2e-project',suite:'6.3',php:'8.5',webserver:'nginx-php-fpm',database:options.database,url:options.projectUrl || 'https://e2e-project.localhost:8081',running:!options.prepared,site_ready:!options.prepared,files_available:!options.prepared,core_available:!!options.prepared,experimental:true,tls_enabled:true,recovery_enabled:recovery,installation:{state:options.prepared?'prepared':'ready'},services:[{name:'web',state:'running'},{name:'php',state:'running'},{name:'database',state:'running'}],code:options.code || {enabled:false,git_available:true,gh_available:true,gh_authenticated:false,signup_url:'https://github.com/signup',worktrees:[]}}]};
   else if(url.pathname==='/api/system')data={ready:!options.missingHost,host:{label:options.hostLabel || 'Test Linux',architecture:'x64',kind:options.hostKind || 'linux'},checks:[],installation:{supported:true,steps:['Install packages'],command:'bash ./setup.sh --install-deps'}};
   else if(url.pathname==='/api/updates'){
    if(options.updatesOffline)return route.fulfill({status:503,contentType:'application/json',body:JSON.stringify({error:'GitHub offline',guide:{steps:['Download the release ZIP']}})});
@@ -33,7 +33,7 @@ async function fixture(options={}){
    else{upgraded=updatePolls>=3;data={phase:upgraded?'done':'installing',target:'1.2.1'};}
   }else if(url.pathname==='/api/server/restart'){calls.push({action:'restart'});restarted=true;data={ok:true};status=202;}
   else if(url.pathname==='/api/version')data={version:restarted?'restarted-build':'updated-build',release_version:(upgraded||restarted)?'1.2.1':'1.2.0'};
-  else if(url.pathname==='/api/catalog')data={profiles:[]};
+  else if(url.pathname==='/api/catalog')data={profiles:options.profiles || []};
   else if(url.pathname.endsWith('/snapshots'))data={items:[{name:'20261028_120000'}]};
   else if(url.pathname.endsWith('/exports'))data={items:[{name:'e2e-project-20261028_120000.tar.gz',size:1024}]};
   else if(url.pathname.endsWith('/acp-login')||url.pathname==='/api/system/install'){
@@ -41,12 +41,28 @@ async function fixture(options={}){
   }else if(url.pathname==='/api/workbench'){
    const body=req.postDataJSON();calls.push(body);
    if(body.action==='uploads_preview')data={ok:true,output:'upload_max_filesize = 256M\npost_max_size = 320M'};
-   else{const id=String(jobs.size+1).padStart(32,'0');jobs.set(id,{action:body.action,polls:0});if(options.dropResponse){options.dropResponse=false;return route.abort('connectionaborted');}data={job_id:id,name:body.name,action:body.action};status=202;}
+   else{const id=String(jobs.size+1).padStart(32,'0');const error=body.action==='install'&&![...jobs.values()].some(job=>job.action==='install')?options.firstInstallError:undefined;jobs.set(id,{action:body.action,polls:0,error});if(options.dropResponse){options.dropResponse=false;return route.abort('connectionaborted');}data={job_id:id,name:body.name,action:body.action};status=202;}
   }else if(url.pathname==='/api/jobs')data={items:[...jobs.entries()].map(([job_id,job])=>({job_id,action:job.action,name:'e2e-project',state:job.polls>=2?'done':'running'}))};
   else if(url.pathname.startsWith('/api/jobs/')){
    const job=jobs.get(url.pathname.split('/').pop());job.polls++;const done=job.polls>=2;
    if(done&&job.action==='remove')removed=true;if(done&&job.action==='recovery_install')recovery=true;if(done&&job.action==='recovery_remove')recovery=false;
-   data={name:'e2e-project',action:job.action,state:done?'done':'running',stage:'Sicherung und Werkzeug werden vorbereitet',output:'Sicherung: /isolated/snapshot\nhttps://manual.woltlab.com/de/',error:'',result:job.action==='acp_login'?{url:'https://e2e-project.localhost:8081/wsc-local-acp-test.php',token:'one-use-token'}:{completed:true}};if(done&&job.action==='host_install')options.missingHost=false;if(options.failAcp&&job.action==='acp_login'){data.state='failed';data.error='Admin password changed';}
+   data={name:'e2e-project',action:job.action,state:done?'done':'running',stage:'Sicherung und Werkzeug werden vorbereitet',output:'Sicherung: /isolated/snapshot\nhttps://manual.woltlab.com/de/',error:'',result:job.action==='acp_login'?{url:(options.projectUrl || 'https://e2e-project.localhost:8081')+'/wsc-local-acp-test.php',token:'one-use-token'}:{completed:true}};if(done&&job.action==='host_install')options.missingHost=false;if(options.failAcp&&job.action==='acp_login'){data.state='failed';data.error='Admin password changed';}
+   if(done&&job.error){data.state='failed';data.error=job.error;}
+   if(done&&options.failSnapshotRestart&&job.action==='snapshot'){
+    const networkFailure=options.failSnapshotRestart==='network';
+    data.state='failed';
+    data.error=[
+     'Snapshot ohne Copy-on-Write (geschätzt): 1.0 MiB. Am Ziel frei: 10.0 MiB.',
+     'Fehler: Sicherung erstellt: /isolated/snapshot',
+     'Der vorherige Projektzustand konnte nicht wiederhergestellt werden.',
+     networkFailure
+      ? 'Docker hat im Standard-Adresspool keine freien Subnetze. Prüfe die Docker-Netze und versuche es danach mit demselben Projekt erneut.'
+      : 'Ein lokaler Projektport ist belegt. Projekte mit HTTPS auf Port 443 behalten ihre Portzuordnung.',
+     'runtime.log: /isolated/runtime.log',
+     '',
+     networkFailure?'all predefined address pools have been fully subnetted':'bind: address already in use',
+    ].join('\n');
+   }
   }else if(url.pathname.endsWith('/recovery'))data={url:'https://e2e-project.localhost:8081/wsc-recovery.php',directory:'/isolated/project/site'};
   else if(url.pathname.endsWith('/credentials'))data={admin:{username:options.username||'admin',email:'admin@example.test',password:options.password||'test-password'},database:{host:'database',name:'woltlab',username:'wsc',password:'test-db-password'}};
   else if(url.pathname.endsWith('/installed'))data={ready:true,reason:'',packages:[{identifier:'com.woltlab.wcf',name:'WoltLab Suite Core',version:'6.2.8',author:'WoltLab GmbH',application:true}],styles:[{identifier:'com.woltlab.wcf.style',name:'Core Stil',version:'6.0.0',author:'',default:true,disabled:false},{identifier:'com.example.meer',name:'Meer',version:'1.0.0',author:'',default:false,disabled:false}]};
@@ -58,6 +74,35 @@ async function fixture(options={}){
 }
 async function completed(page){await page.waitForFunction(()=>!document.querySelector('#operation-result').hidden);assert.equal(await page.locator('#operation-result').evaluate(e=>e.classList.contains('error')),false);await page.waitForFunction(()=>document.querySelector('#operation-status').hidden);}
 
+for(const [language,failure] of [['de','port'],['en','port'],['en','network']])test(`verified snapshot and failed ${failure} restart are both visible in ${language}`,async()=>{
+ const {context,page,card,calls,errors}=await fixture({failSnapshotRestart:failure});
+ try{
+  if(language==='en'){
+   await page.locator('#language-toggle').click();
+   await page.waitForFunction(()=>document.documentElement.lang==='en');
+  }
+  await card.locator('[data-tab=backups]').click();
+  await card.locator('[data-action=snapshot]').click();
+  await page.locator('#action-accept').click();
+  const result=page.locator('#operation-result.error');
+  await result.waitFor({state:'visible'});
+  const message=await page.locator('#output').textContent();
+  assert.ok(message.includes(language==='en'?'Backup created: /isolated/snapshot':'Sicherung erstellt: /isolated/snapshot'));
+  assert.ok(message.includes(language==='en'?'The previous project state could not be restored.':'Der vorherige Projektzustand konnte nicht wiederhergestellt werden.'));
+  assert.ok(message.includes(language==='en'?'Free space at destination: 10.0 MiB.':'Am Ziel frei: 10.0 MiB.'));
+  assert.match(message,/runtime.log: \/isolated\/runtime.log/);
+  if(failure==='network'){
+   assert.match(message,/Docker has no free subnets in its default address pool/);
+   assert.match(message,/all predefined address pools have been fully subnetted/);
+  }else{
+   assert.ok(message.includes(language==='en'?'Projects using HTTPS on port 443 keep their port assignment.':'Projekte mit HTTPS auf Port 443 behalten ihre Portzuordnung.'));
+   assert.match(message,/bind: address already in use/);
+  }
+  assert.equal(calls.filter(item=>item.action==='snapshot').length,1);
+  assert.deepEqual(errors,[]);
+ }finally{await context.close();}
+});
+
 test('contextual help, keyboard dismissal, and theme icons persist',async()=>{const {context,page,errors}=await fixture();await page.locator('[data-info=recovery]').click();await page.locator('#action-dialog').waitFor({state:'visible'});assert.match(await page.locator('#action-heading').innerText(),/Recovery/);await page.keyboard.press('Escape');assert.equal(await page.locator('[data-info=recovery]').evaluate(e=>e===document.activeElement),true);assert.equal(await page.locator('.theme-switch select, .header-controls [data-info=theme]').count(),0);assert.equal(await page.locator('.theme-switch button').count(),3);await page.locator('[data-color-mode=dark]').click();assert.equal(await page.locator('[data-color-mode=dark]').getAttribute('aria-pressed'),'true');assert.equal(await page.locator('html').getAttribute('data-theme'),'dark');await page.reload({waitUntil:'networkidle'});assert.equal(await page.locator('[data-color-mode=dark]').getAttribute('aria-pressed'),'true');await page.locator('[data-color-mode=system]').click();await page.emulateMedia({colorScheme:'light'});await page.waitForFunction(()=>document.documentElement.dataset.theme==='light');assert.equal(await page.locator('html').getAttribute('data-theme'),'light');await page.emulateMedia({colorScheme:'dark'});await page.waitForFunction(()=>document.documentElement.dataset.theme==='dark');assert.equal(await page.locator('html').getAttribute('data-theme'),'dark');await page.locator('[data-color-mode=light]').focus();await page.keyboard.press('Enter');assert.equal(await page.locator('html').getAttribute('data-theme'),'light');await page.setViewportSize({width:390,height:844});await page.waitForFunction(()=>document.documentElement.scrollWidth<=innerWidth);assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);assert.deepEqual(errors,[]);await context.close();});
 
 for(const action of ['guide_domain','guide_directory','guide_migration','recovery_install','recovery_remove'])test(`${action}: modal confirmation, background status, explained result`,async()=>{const {context,page,card,calls,errors}=await fixture();if(action==='recovery_remove'){await card.locator('[data-action=recovery_install]').click();await page.locator('#action-accept').click();await completed(page);await page.locator('#action-dialog').waitFor({state:'visible'});await page.locator('#action-accept').click();}
@@ -67,6 +112,41 @@ for(const action of ['guide_domain','guide_directory','guide_migration','recover
  assert.equal(calls.filter(c=>c.action===action).length,1);assert.deepEqual(errors,[]);await context.close();});
 
 test('delete requires matching project name in the modal',async()=>{const {context,page,card,calls,errors}=await fixture();await card.locator('[data-action=remove]').click();await page.locator('#action-input').fill('wrong');await page.locator('#action-accept').click();assert.equal(await page.locator('#action-input-error').isVisible(),true);assert.equal(calls.length,0);await page.locator('#action-input').fill('e2e-project');await page.locator('#action-accept').click();await completed(page);await card.waitFor({state:'detached'});assert.equal(calls[0].action,'remove');assert.deepEqual(errors,[]);await context.close();});
+
+test('unknown database profiles never display as MariaDB',async()=>{
+ const {context,page,card,errors}=await fixture({database:'future'});
+ try {
+  await card.locator('[data-tab=services]').click();
+  assert.match(await card.locator('[data-panel=services]').innerText(),/Unbekanntes Datenbankprofil/);
+  assert.doesNotMatch(await card.innerText(),/MariaDB/);
+  await page.locator('#language-toggle').click();
+  await page.waitForFunction(()=>document.documentElement.lang==='en');
+  await card.locator('[data-tab=services]').click({timeout:3000});
+  assert.match(await card.locator('[data-panel=services]').innerText(),/Unknown database profile/);
+  assert.deepEqual(errors,[]);
+ }finally{await context.close();}
+});
+
+test('the 6.3 hint follows the catalogue minimum in both languages', async () => {
+ const {context,page,errors}=await fixture({profiles:[{suite:'6.3',php_min:'8.4.31',php_choices:['8.5','8.6']}]});
+ try {
+  for(const [language,expected] of [['de','PHP ab 8.4.31.'],['en','PHP 8.4.31 or later.']]){
+   if(language==='en'){
+    await page.locator('#language-toggle').click();
+    await page.waitForFunction(()=>document.documentElement.lang==='en');
+    await page.waitForLoadState('networkidle');
+   }
+   await page.locator('[data-create-open]:visible').first().click({timeout:3000});
+   await page.locator('#suite-version').selectOption('6.3',{timeout:3000});
+   assert.ok((await page.locator('#suite-hint').innerText()).includes(expected));
+   assert.deepEqual(await page.locator('#php-version option').evaluateAll(items=>items.map(item=>item.value)),['8.5','8.6']);
+   await page.locator('#suite-version').selectOption('6.2');
+   assert.doesNotMatch(await page.locator('#suite-hint').innerText(),/8\.4\.31/);
+   await page.keyboard.press('Escape');
+  }
+  assert.deepEqual(errors,[]);
+ }finally{await context.close();}
+});
 
 test('upload dialog validates size and shows a separate change preview',async()=>{const {context,page,card,calls,errors}=await fixture();await card.locator('[data-action=uploads]').click();await page.locator('#action-input').fill('invalid');await page.locator('#action-accept').click();assert.equal(await page.locator('#action-input-error').isVisible(),true);assert.equal(calls.length,0);await page.locator('#action-input').fill('256M');await page.locator('#action-accept').click();await page.locator('.change-preview').waitFor();assert.match(await page.locator('.change-preview').innerText(),/upload_max_filesize/);await page.locator('#action-accept').click();await page.waitForFunction(()=>document.querySelector('#operation-status').hidden);assert.deepEqual(calls.map(c=>c.action),['uploads_preview','uploads_apply']);assert.deepEqual(errors,[]);await context.close();});
 
@@ -90,13 +170,79 @@ test('German is default; English persists and leaves credentials untouched',asyn
 
 test('language is an icon switch with an explicit saved state',async()=>{const {context,page}=await fixture();const button=page.locator('#language-toggle');assert.equal(await button.getAttribute('role'),'switch');assert.equal(await button.getAttribute('aria-checked'),'false');assert.equal(await button.locator('use').getAttribute('href'),'/icons.svg#globe');await button.click();await page.waitForFunction(()=>document.documentElement.lang==='en');assert.equal(await button.getAttribute('aria-checked'),'true');await context.close();});
 
-test('ACP click hands a one-use token to a new tab by POST',async()=>{const {context,page,card,errors}=await fixture();let posted=null;await context.route('**/wsc-local-acp-test.php',async route=>{posted=route.request();await route.fulfill({body:'ACP session received',contentType:'text/plain'});});const popupPromise=page.waitForEvent('popup');await card.locator('[data-action=acp_login]').click();const popup=await popupPromise;await popup.waitForURL('**/wsc-local-acp-test.php');await popup.waitForLoadState();assert.equal(posted.method(),'POST');assert.equal(posted.postData(),'token=one-use-token');assert.equal(new URL(posted.url()).search,'');assert.deepEqual(errors,[]);await context.close();});
+for (const projectUrl of ['https://e2e-project.localhost:8081', 'https://127.0.0.2']) {
+ test('Website and one-use ACP POST use ' + projectUrl, async () => {
+  const {context,page,card,errors}=await fixture({projectUrl});
+  try {
+   assert.equal(await card.getByRole('link',{name:'Website öffnen'}).getAttribute('href'),projectUrl+'/');
+   let posted;
+   await context.route('**/wsc-local-acp-test.php',async route=>{
+    posted=route.request();
+    await route.fulfill({body:'ACP session received',contentType:'text/plain'});
+   });
+   const popupPromise=page.waitForEvent('popup');
+   await card.locator('[data-action=acp_login]').click();
+   const popup=await popupPromise;
+   await popup.waitForURL(projectUrl+'/wsc-local-acp-test.php',{timeout:5000});
+   assert.equal(posted.method(),'POST');
+   assert.equal(posted.postData(),'token=one-use-token');
+   assert.equal(posted.url(),projectUrl+'/wsc-local-acp-test.php');
+   assert.deepEqual(errors,[]);
+  } finally {await context.close();}
+ });
 
-test('failed ACP login explains the normal manual fallback',async()=>{const {context,page,card,errors}=await fixture({failAcp:true});await card.locator('[data-action=acp_login]').click();await page.locator('#action-dialog').waitFor({state:'visible'});assert.match(await page.locator('#action-description').innerText(),/password changed/);assert.equal(await page.locator('#action-content a').getAttribute('href'),'https://e2e-project.localhost:8081/acp/');assert.deepEqual(errors,[]);await context.close();});
+ test('Failed login offers the manual ACP link for ' + projectUrl,async()=>{
+  const {context,page,card,errors}=await fixture({failAcp:true,projectUrl});
+  try {
+   await card.locator('[data-action=acp_login]').click();
+   await page.locator('#action-dialog').waitFor({state:'visible'});
+   assert.match(await page.locator('#action-description').innerText(),/password changed/);
+   assert.equal(await page.locator('#action-content a').getAttribute('href'),projectUrl+'/acp/');
+   assert.deepEqual(errors,[]);
+  } finally {await context.close();}
+ });
+}
+
 
 test('missing prerequisites require preview before launching the terminal',async()=>{const {context,page,calls,errors}=await fixture({missingHost:true});await page.locator('.app-nav [data-view=system]').click();await page.locator('[data-action=host_install]').click();assert.match(await page.locator('#action-content').innerText(),/Install packages/);await page.locator('#action-cancel').click();assert.equal(calls.length,0);await page.locator('[data-action=host_install]').click();await page.locator('#action-accept').click();await completed(page);assert.equal(calls[0].action,'host_install');assert.equal(await page.locator('[data-action=host_install]').count(),0);assert.deepEqual(errors,[]);await context.close();});
 
 for(const language of ['de','en'])test(`automatic installation passes the selected ${language} dashboard language`,async()=>{const {context,page,card,calls,errors}=await fixture({prepared:true,browserLocale:'en-US'});if(language==='en'){await page.locator('#language-toggle').click();await page.waitForFunction(()=>document.documentElement.lang==='en');await page.waitForLoadState('networkidle');}await card.locator('[data-tab=credentials]').click();await card.locator('[data-action=install]').click();await page.locator('#operation-status').waitFor({state:'visible'});if(language==='en'){await page.locator('#language-toggle').click();await page.waitForFunction(()=>document.documentElement.lang==='de');await page.waitForLoadState('networkidle');}await completed(page);const install=calls.find(call=>call.action==='install');assert.ok(install);assert.equal(install.language,language);assert.equal(calls.filter(call=>call.action==='install').length,1);assert.deepEqual(errors,[]);await context.close();});
+
+const networkFailures = [
+ {name: 'exhausted pool', raw: 'all predefined address pools have been fully subnetted',
+  german: 'Docker hat im Standard-Adresspool keine freien Subnetze. Prüfe die Docker-Netze und versuche es danach mit demselben Projekt erneut.',
+  english: 'Docker has no free subnets in its default address pool. Check the Docker networks, then retry with the same project.'},
+ {name: 'overlapping subnet', raw: 'Pool overlaps with other one on this address space',
+  german: 'Das Docker-Subnetz überschneidet sich mit einem vorhandenen Netz. Prüfe die Adressbereiche und versuche es danach mit demselben Projekt erneut.',
+  english: 'The Docker subnet overlaps with an existing network. Check the address ranges, then retry with the same project.'},
+];
+for (const [language, failure] of [['de', networkFailures[0]], ['en', networkFailures[0]], ['en', networkFailures[1]]]) {
+ test(`Docker ${failure.name} remains retryable in ${language}`, async () => {
+  const details = 'runtime.log: /isolated/logs/runtime.log\n' + failure.raw;
+  const firstInstallError = 'Fehler: ' + failure.german + '\n' + details;
+  const {context, page, card, calls, errors} = await fixture({prepared: true, firstInstallError});
+  try {
+   if (language === 'en') {
+    await page.locator('#language-toggle').click();
+    await page.waitForFunction(() => document.documentElement.lang === 'en');
+   }
+   await card.locator('[data-tab=credentials]').click();
+   const install = card.locator('[data-action=install]');
+   await install.click();
+   const result = page.locator('#operation-result.error');
+   await result.waitFor();
+   const message = await result.textContent();
+   const expected = language === 'en' ? 'Error: ' + failure.english : 'Fehler: ' + failure.german;
+   assert.equal(message, expected + '\n' + details);
+   await install.click();
+   await completed(page);
+   assert.deepEqual(calls.filter(call => call.action === 'install').map(call => call.name), ['e2e-project', 'e2e-project']);
+   assert.deepEqual(errors, []);
+  } finally {
+   await context.close();
+  }
+ });
+}
 
  test('update notice opens preview; cancel is harmless; restart reconnects without an old job',async()=>{const {context,page,calls,errors}=await fixture({updatesAvailable:true});await page.locator('#update-notice').waitFor({state:'visible'});await page.locator('#update-notice [data-view=updates]').click();await page.locator('#updates-install').click();await page.locator('#action-dialog').waitFor({state:'visible'});assert.match(await page.locator('#action-description').innerText(),/Prüfsummenkontrolle/);await page.locator('#action-cancel').click();assert.equal(calls.length,0);await page.locator('#updates-install').click();await page.locator('#action-accept').click();await page.waitForFunction(()=>location.search.includes('ui=updated-build'),{},{timeout:20000});await page.waitForFunction(()=>document.querySelector('#operation-result').textContent.includes('1.2.1'));assert.equal(calls.filter(call=>call.action==='self_update').length,1);assert.equal(calls[0].confirm,true);assert.equal(await page.locator('#update-notice').isVisible(),false);assert.deepEqual(errors,[]);await context.close();});
  test('local code changes offer manual instructions instead of overwrite',async()=>{const {context,page,calls,errors}=await fixture({updatesAvailable:true,updatesBlocked:true});await page.locator('.app-nav [data-view=updates]').click();await page.locator('#updates-status').waitFor();assert.equal(await page.locator('#updates-install').isDisabled(),true);assert.match(await page.locator('#updates-status').innerText(),/Codeänderungen/);await page.locator('#updates-guide').click();assert.match(await page.locator('#action-content').innerText(),/sichern oder committen/);assert.equal(calls.length,0);assert.deepEqual(errors,[]);await context.close();});

@@ -11,7 +11,7 @@ import time
 import threading
 import urllib.parse
 import urllib.request
-from cli import read_project, parse_env, project_status, _SetupFormParser, _post_setup_step, _IPv4HTTPHandler, _IPv4HTTPSHandler
+from cli import read_project, parse_env, project_status, _SetupOriginHandler, _SetupFormParser, _post_setup_step, _IPv4HTTPHandler, _IPv4HTTPSHandler, https_bind_address, is_ipv4_loopback
 
 TTL = 60
 
@@ -19,7 +19,7 @@ TTL = 60
 def local_origin(url: str) -> tuple[str, str, int]:
     parsed = urllib.parse.urlsplit(url)
     host = parsed.hostname or ''
-    if parsed.scheme not in {'http', 'https'} or not (host in {'localhost', '127.0.0.1'} or re.fullmatch(r'(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+localhost',host)) or parsed.username or parsed.password:
+    if parsed.scheme not in {'http', 'https'} or not (host == 'localhost' or is_ipv4_loopback(host) or re.fullmatch(r'(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+localhost',host)) or parsed.username or parsed.password:
         raise ValueError('ACP-Direktlogin ist nur für lokale Projektadressen verfügbar.')
     return parsed.scheme, host, parsed.port or (443 if parsed.scheme == 'https' else 80)
 
@@ -36,7 +36,7 @@ def authenticate(base: str, values: dict, user_agent: str) -> http.cookiejar.Coo
     origin = local_origin(base)
     jar = http.cookiejar.CookieJar()
     context = ssl._create_unverified_context()  # Only a verified local instance is allowed above.
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPCookieProcessor(jar), LocalRedirects(origin), _IPv4HTTPHandler(), _IPv4HTTPSHandler(context=context))
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPCookieProcessor(jar), LocalRedirects(origin), _SetupOriginHandler(base), _IPv4HTTPHandler(), _IPv4HTTPSHandler(context=context))
     url = base.rstrip('/') + '/acp/'
     with opener.open(urllib.request.Request(url, headers={'User-Agent': user_agent}), timeout=30) as response:
         page = response.read(4*1024*1024).decode('utf-8','replace');url=response.geturl()
@@ -58,10 +58,16 @@ def authenticate(base: str, values: dict, user_agent: str) -> http.cookiejar.Coo
 
 def prepare(name: str, user_agent: str) -> dict:
     cfg, root, secret = read_project(name)
-    local_origin(cfg['url'])
+    scheme, host, port = local_origin(cfg['url'])
+    binding = https_bind_address(cfg)
+    dedicated = binding != '127.0.0.1' or (is_ipv4_loopback(host) and host != '127.0.0.1')
+    if dedicated and (scheme, host, port) != ('https', binding, cfg.get('https_port')):
+        raise ValueError('Die ACP-Adresse stimmt nicht mit der HTTPS-Bindung des Projekts überein.')
     status = project_status(name)
     if not status.get('site_ready') or not status.get('running'):
         raise ValueError('Starte zuerst die vollständig eingerichtete WoltLab-Installation.')
+    if status.get('port_mismatch'):
+        raise ValueError('Die veröffentlichte HTTPS-Adresse stimmt nicht mit der Projektkonfiguration überein.')
     if not user_agent or len(user_agent)>1024 or '\r' in user_agent or '\n' in user_agent:
         raise ValueError('Ungültige Browserkennung.')
     jar = authenticate(cfg['url'],parse_env(secret),user_agent)

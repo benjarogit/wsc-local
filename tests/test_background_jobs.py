@@ -54,6 +54,29 @@ class BackgroundJobTests(unittest.TestCase):
         except urllib.error.HTTPError as error: response=error
         with response: return response.status, json.load(response)
 
+    def test_create_profile_keeps_php86_and_mysql84_together(self):
+        code, catalog = self.request('/api/catalog')
+        self.assertEqual(code, 200)
+        suite = next(profile for profile in catalog['profiles'] if profile['suite'] == '6.3')
+        self.assertIn('8.6', suite['php_choices'])
+        body = {
+            'action': 'create', 'project': 'combined-profile', 'source': 'zip',
+            'suite': '6.3', 'php': '8.6', 'database': 'mysql84', 'experimental_ack': True,
+        }
+        self.release.set()
+        with patch.object(panel, 'ensure_docker_ready'), patch.object(panel, 'save_setup_credentials') as save:
+            code, response = self.request('/api/workbench', body)
+            self.assertEqual(code, 200)
+            self.assertTrue(response['ok'])
+            self.assertEqual(self.calls, [(
+                'create', 'combined-profile', '--suite', '6.3', '--webserver', 'nginx-php-fpm',
+                '--database', 'mysql84', '--buffer-pool', '128', '--php', '8.6', '--experimental',
+            )])
+            code, _ = self.request('/api/workbench', dict(body, database='mysql8'))
+            self.assertEqual(code, 400)
+            self.assertEqual(len(self.calls), 1)
+            save.assert_called_once()
+
     def test_backup_returns_before_completion_and_reconnects(self):
         code, task=self.request('/api/workbench', {'action':'snapshot','name':'project'})
         self.assertEqual(202, code)
@@ -231,6 +254,13 @@ class BackgroundJobTests(unittest.TestCase):
     def test_update_waits_for_running_project_operation(self):
         self.request('/api/workbench',{'action':'snapshot','name':'project'})
         self.assertEqual(self.request('/api/updates/apply',{'version':'1.2.1','confirm':True})[0],409)
+
+    def test_restart_rejects_unexpected_payload_before_launch(self):
+        with patch.object(panel.subprocess, 'Popen') as popen:
+            for body in ([], {'unexpected': True}):
+                with self.subTest(body=body):
+                    self.assertEqual(self.request('/api/server/restart', body)[0], 400)
+        popen.assert_not_called()
 
     def test_dashboard_restart_starts_the_launcher_and_waits_for_work(self):
         with patch.object(panel.subprocess, 'Popen') as popen:

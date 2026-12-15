@@ -1,5 +1,8 @@
 """Regression coverage for local login boundaries and OS terminal installers."""
 import http.cookiejar
+import io
+import urllib.response
+from email.message import Message
 import sys
 import tempfile
 import time
@@ -11,12 +14,61 @@ import acp_login
 import host_install
 
 class LoginTests(unittest.TestCase):
+    def test_acp_login_sends_origin_for_local_post_only(self):
+        for base in ("https://127.0.0.5", "https://example.localhost:8443"):
+            requests = []
+
+            def respond(handler, request):
+                requests.append(request)
+                content = b'<form action="/acp/"></form>' if len(requests) == 1 else b'User.init(1, "test")'
+                response = urllib.response.addinfourl(io.BytesIO(content), Message(), request.full_url, 200)
+                response.msg = "OK"
+                return response
+
+            with patch.object(acp_login._IPv4HTTPSHandler, "https_open", respond):
+                acp_login.authenticate(base, {}, "browser-agent")
+            self.assertEqual([r.get_method() for r in requests], ["GET", "POST"])
+            self.assertIsNone(requests[0].get_header("Origin"))
+            self.assertEqual(requests[1].get_header("Origin"), base)
+            self.assertEqual(requests[1].get_header("User-agent"), "browser-agent")
+
     def test_remote_origins_and_php_interpolation_are_rejected(self):
         for url in ('https://example.com', 'https://local.test', 'https://localhost.evil.test','https://user@localhost','file:///localhost','https://$bad.localhost','https://bad".localhost'):
             with self.subTest(url=url),self.assertRaises(ValueError): acp_login.local_origin(url)
         self.assertEqual(acp_login.local_origin('https://project.localhost:8081'),('https','project.localhost',8081))
+        self.assertEqual(acp_login.local_origin('https://127.0.0.2/'), ('https', '127.0.0.2', 443))
+        redirects = acp_login.LocalRedirects(('https', '127.0.0.2', 443))
+        with self.assertRaises(ValueError):
+            redirects.redirect_request(None, None, 302, '', {}, 'https://127.0.0.3/acp/')
+        config = {'url': 'https://127.0.0.3', 'https_bind_address': '127.0.0.2', 'https_port': 443}
+        with patch.object(acp_login, 'read_project', return_value=(config, None, None)):
+            with self.assertRaisesRegex(ValueError, 'HTTPS-Bindung'):
+                acp_login.prepare('project', 'browser-agent')
+
         redirects=acp_login.LocalRedirects(('https','project.localhost',8081))
         with self.assertRaises(ValueError):redirects.redirect_request(None,None,302,'',{},'https://other.localhost:8081/acp/')
+
+    def test_mismatch_stops_login_before_credentials_are_read(self):
+        for url, mismatch in (
+            ('https://127.0.0.1', False),
+            ('https://project.localhost', False),
+            ('https://127.0.0.2:8443', False),
+            ('http://127.0.0.2:443', False),
+            ('https://127.0.0.2', True),
+        ):
+            config = {'url': url, 'https_bind_address': '127.0.0.2', 'https_port': 443}
+            status = {'running': True, 'site_ready': True, 'port_mismatch': mismatch}
+            with (
+                self.subTest(url=url),
+                patch.object(acp_login, 'read_project', return_value=(config, None, None)),
+                patch.object(acp_login, 'project_status', return_value=status),
+                patch.object(acp_login, 'parse_env') as read_secret,
+                patch.object(acp_login, 'authenticate') as login,
+            ):
+                with self.assertRaisesRegex(ValueError, 'HTTPS-Adresse' if mismatch else 'HTTPS-Bindung'):
+                    acp_login.prepare('project', 'browser-agent')
+                read_secret.assert_not_called()
+                login.assert_not_called()
 
     def test_bridge_uses_hash_and_expiry_without_admin_password(self):
         with tempfile.TemporaryDirectory() as directory:

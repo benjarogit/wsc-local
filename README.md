@@ -112,7 +112,7 @@ Du klickst den WoltLab-Installer nicht selbst durch. Ein Spinner zeigt den Forts
 <details>
 <summary><strong>Was beim Einrichten genau passiert</strong></summary>
 
-1. **Projekt vorbereiten:** Name, Suite-Version und Quelle wählen. Nginx/PHP-FPM mit MariaDB ist der Standard. Apache, passende PHP-Profile, MySQL 8 und eigene Adminwerte stehen unter den optionalen Einstellungen.
+1. **Projekt vorbereiten:** Name, Suite-Version und Quelle wählen. Nginx/PHP-FPM mit MariaDB ist der Standard. Apache, passende PHP-Profile, MySQL 8.0 oder 8.4 und eigene Adminwerte stehen unter den optionalen Einstellungen. Bei WoltLab 6.3 unterstützt das Erstellungsformular MariaDB oder MySQL 8.4. Bestehende MySQL-8.0-Projekte behalten ihr Profil. Bei unbekanntem Datenbankprofil verhindert WSC Lokal den Start mit einem falschen Datenbankserver.
 2. **Sprache und Login-Daten prüfen:** Oben DE oder EN wählen; diese Sprache übernimmt die Suite bei der Einrichtung. Den sicher erzeugten Adminzugang ansehen und bei Bedarf Name, E-Mail und Passwort ändern.
 3. **Einrichten:** Die Workbench startet die Umgebung, richtet HTTPS ein und installiert WoltLab vollständig. Website, Ressourcen und tatsächliche Admin-Anmeldung werden geprüft. Danach öffnest du die Website oder meldest dich über **ACP öffnen** direkt in der Administration an.
 
@@ -187,7 +187,8 @@ Informationssymbole öffnen Erklärungen. Bestätigungen erscheinen in Dialogen 
 mail:1025
 ```
 
-- **Sicherungen:** Dateisystem und Datenbank gemeinsam sichern, Prüfsummen kontrollieren und einen Stand wiederherstellen. Vor dem Restore wird der aktuelle Stand gesichert.
+- **Sicherungen:** Dateisystem und Datenbank gemeinsam sichern, Prüfsummen kontrollieren und einen Stand wiederherstellen. Vor dem Restore wird der aktuelle Stand gesichert. Unter Linux verwendet die Workbench für Website-Dateien Copy-on-Write, soweit das Dateisystem es unterstützt. Andernfalls erstellt sie eine gewöhnliche Kopie. Vor dem Kopieren eines lokalen Snapshots meldet der Befehl die geschätzte Größe einer vollständigen Kopie und den freien Platz am Ziel. Die Schätzung umfasst den Datenbank-Dump und basiert auf den logischen Dateigrößen. Scheitert der anschließende Projektstart, meldet die Workbench den Pfad zur fertigen Sicherung und den Startfehler.
+- **Vor dem Sichern und Wiederherstellen** den Mail-Testdienst stoppen und das Projekt vollständig starten oder stoppen. Neue lokale Sicherungen enthalten das Datenbankprofil. Weicht es oder die Suite-Version vom Ziel ab, bricht die Wiederherstellung vor dem ersten Dienstwechsel ab. Bei alten Sicherungen ohne Profil bitte die Datenbank selbst abgleichen.
 - **Export und Serverumzug:** Ein Paket mit Dateien, SQL-Dump, Projektkonfiguration, Prüfsummen und Importanleitung erstellen und herunterladen. **Serverumzug vorbereiten** ergänzt die Erklärung für den Zielserver und verwendet dasselbe Exportformat. Das Einspielen auf dem Server ist geführt; SSH-Deployments sind nicht enthalten.
 - **WoltLab-Werkzeuge:** Diagnose, Uploadlimits mit Änderungsvorschau, offizielles Recovery Tool und dessen Entfernung. Domain- und Verzeichniswerkzeuge erstellen eine Sicherung und öffnen die Anleitung; sie ändern App-Pfade oder Datenbankwerte nicht automatisch.
 - **Eigener Code (optional):** Unter Werkzeuge ein lokales Git nur für Pakete und Styles anlegen, Arbeitskopien für weitere Agenten-Fenster und wahlweise ein privates GitHub-Repository `wsc-<projekt>` verbinden. Die laufende Installation und Zugangsdaten bleiben außerhalb. Fehlen Git oder die GitHub-CLI, zeigt ein Dialog den Befehl für das System. Die Workbench installiert sie nicht selbst. Die Anmeldung auf github.com fragt deine Zugangsdaten ab. Das Dashboard speichert kein Passwort und kein Token. Das Informationssymbol erklärt die Schritte. Beim Projekt-Löschen bleibt ein verknüpftes GitHub-Repository bestehen.
@@ -218,7 +219,7 @@ Die Profile orientieren sich am [offiziellen WoltLab-Handbuch](https://manual.wo
 | Profil | Badge | Was du bekommst |
 |---|---|---|
 | WSC 6.2 | ![Standard](https://img.shields.io/badge/Standard-2da44e) | Core 6.2.8 automatisch, mit SHA-256-Prüfung, oder eigenes ZIP. PHP 8.4 und lokales HTTPS |
-| WSC 6.3 | ![inoffiziell](https://img.shields.io/badge/inoffiziell-bf8700) | Entwicklungsbuild aus [YoureCom/wsc-63-testbuilds](https://github.com/YoureCom/wsc-63-testbuilds), gebaut aus WoltLab/WCF. PHP 8.5 und HTTPS, für lokale Tests |
+| WSC 6.3 | ![inoffiziell](https://img.shields.io/badge/inoffiziell-bf8700) | Entwicklungsbuild aus [YoureCom/wsc-63-testbuilds](https://github.com/YoureCom/wsc-63-testbuilds), gebaut aus WoltLab/WCF. Das Profil setzt mindestens PHP 8.4.28 voraus. Im Dashboard stehen PHP 8.5 (Standard) und 8.6 für lokale Tests mit HTTPS zur Wahl. |
 | WSC 5.5, 6.0, 6.1 | ![eigenes ZIP](https://img.shields.io/badge/eigenes_ZIP-6e7781) | Ein passendes Installations-ZIP von dir. Die Profile sind als Legacy gekennzeichnet |
 
 Eigene ZIPs wählst du direkt im Dashboard aus, maximal 256 MiB und mit `install.php`. Lizenzpflichtige Anwendungen benötigen dein eigenes geeignetes Archiv und eine passende WoltLab-Lizenz. Der freie Core benötigt beim lokalen Setup keine Lizenzzugangsdaten.

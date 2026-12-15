@@ -21,7 +21,7 @@ from panel_version import panel_version
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "workbench"))
-from cli import PROJECTS as WORKBENCH_PROJECTS, PROFILES, project_names, project_status, read_project, parse_env, save_setup_credentials, installed_content  # noqa: E402
+from cli import PROJECTS as WORKBENCH_PROJECTS, DATABASE_PROFILES, PROFILES, project_names, project_status, read_project, parse_env, save_setup_credentials, installed_content  # noqa: E402
 from host_system import system_report
 from acp_login import prepare as prepare_acp_login
 from host_install import installation_plan, launch_installation
@@ -372,8 +372,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, {**system_report(), "installation": installation_plan()})
             return
         if path == "/api/catalog":
-            php = {"5.5": ["8.1"], "6.0": ["8.3", "8.2"], "6.1": ["8.3", "8.2"], "6.2": ["8.4", "8.3", "8.2"], "6.3": ["8.5"]}
-            self._json(200, {"profiles": [{**profile, "php_choices": php[profile["suite"]], "download_available": profile["suite"] in {"6.2", "6.3"}} for profile in PROFILES]})
+            self._json(200, {"profiles": [{**profile, "download_available": profile["suite"] in {"6.2", "6.3"}} for profile in PROFILES]})
             return
         profile_match = re.fullmatch(r"/api/instances/([a-z0-9][a-z0-9-]{0,39})/profile", path)
         if profile_match:
@@ -554,6 +553,15 @@ class Handler(BaseHTTPRequestHandler):
             self._json(409, {"version_mismatch": True, "version": PANEL_VERSION, "error": "Die Dashboard-Oberfläche ist veraltet. Lade die Seite neu, bevor du weiterarbeitest. Dein Projekt wurde durch diesen Klick nicht verändert."})
             return
         if route == "/api/server/restart":
+            # Consume the dashboard POST before replying, including the busy case.
+            # Closing a socket with unread data can reset the response on Windows.
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if not 0 <= length <= 4096 or (length and json.loads(self.rfile.read(length)) != {}):
+                    raise ValueError
+            except ValueError:
+                self._json(400, {"error": "Ungültige Serveranfrage."})
+                return
             with JOBS_LOCK:
                 busy = UPDATING or STOPPING or updater.state(ROOT).get("phase") in {"checking", "installing", "installed", "restarting", "restoring"} or ACTIVE_COMMANDS or any(job.get("state") == "running" for job in JOBS.values())
             if busy:
@@ -684,8 +692,10 @@ class Handler(BaseHTTPRequestHandler):
                     webserver = body.get("webserver", "nginx-php-fpm")
                     database = body.get("database", "mariadb")
                     php = body.get("php", "")
-                    choices = {"5.5": {"8.1"}, "6.0": {"8.2", "8.3"}, "6.1": {"8.2", "8.3"}, "6.2": {"8.2", "8.3", "8.4"}, "6.3": {"8.5"}}
-                    if database not in {"mariadb", "mysql8"} or (php and php not in choices.get(suite, set())):
+                    choices = next((profile["php_choices"] for profile in PROFILES if profile["suite"] == suite), ())
+                    if (database not in DATABASE_PROFILES
+                            or (suite == "6.3" and database == "mysql8")
+                            or (php and php not in choices)):
                         self._json(400, {"error": "PHP- oder Datenbankauswahl passt nicht zum WoltLab-Profil."})
                         return
                     if not isinstance(project, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,39}", project):

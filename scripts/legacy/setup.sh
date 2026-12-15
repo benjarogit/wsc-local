@@ -125,7 +125,7 @@ load_env
 
 check_conflict() {
     local label="$1" port="$2" name="$3"
-    if container_exists "$name" && ! docker inspect -f '{{.Config.Labels}}' "$name" 2>/dev/null | grep -q "com.docker.compose.project=${COMPOSE_PROJECT_NAME}"; then
+    if container_exists "$name" && ! docker inspect -f '{{.Config.Labels}}' "$name" 2>/dev/null | grep "com.docker.compose.project=${COMPOSE_PROJECT_NAME}" >/dev/null; then
         die "Container-Name belegt: $name – anderen NAME_PREFIX wählen."
     fi
     if port_in_use "$port"; then
