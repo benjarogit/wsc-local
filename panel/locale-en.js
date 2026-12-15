@@ -463,6 +463,7 @@ window.WorkbenchEnglish = {
   "Das Projekt läuft nur teilweise oder mit Zusatzdiensten. Stoppe den Mail-Testdienst und starte oder stoppe das Projekt vollständig.": "The project is partially running or has extra services. Stop the mail test service and fully start or stop the project.",
   "Snapshot und Zielprojekt verwenden unterschiedliche WSC-Hauptversionen.": "The snapshot and target project use different WSC versions.",
   "Snapshot und Zielprojekt verwenden verschiedene Datenbankprofile.": "The snapshot and target project use different database profiles.",
+  "Ungültige Serveranfrage.": "Invalid server request.",
   "ACP-Anmeldung": "ACP login",
   "ACP-Anmeldung wird vorbereitet …": "Preparing ACP login …",
   "Anmelden …": "Signing in …",

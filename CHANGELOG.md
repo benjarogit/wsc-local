@@ -8,6 +8,7 @@
 - CLI und Dashboard unterscheiden ausgeschöpfte Docker-Adresspools und überschneidende Subnetze von anderen Startfehlern. Das vollständige Docker-Protokoll bleibt verfügbar und die Einrichtung lässt sich mit demselben Projekt erneut starten.
 - Meldet Docker beim Wiederholen eines Portstarts einen Netzwerkfehler, bleiben die ursprünglichen Porteinstellungen erhalten. Nach einer fertigen Sicherung werden ihr Speicherort und ein fehlgeschlagener Wiederanlauf gemeinsam angezeigt.
 - Sicherung und Wiederherstellung behalten das vorhandene Docker-Netz des Projekts. Beim Einspielen startet zunächst nur die Datenbank.
+- Beim Dashboard-Neustart liest der Server die Anfrage vor der Antwort vollständig, damit Windows bei laufenden Aufgaben die Rückmeldung erhält.
 - „Website öffnen“ und „ACP öffnen“ verwenden die eigene lokale HTTPS-Adresse des Projekts. Bei widersprüchlichen Adressen stoppt die Anmeldung vor dem Lesen der Zugangsdaten.
 - Die automatische Installation unterstützt die Paketwarteschlange der Suite 6.3 und den bisherigen Ablauf.
 - Bei unbekanntem Datenbankprofil verhindert WSC Lokal den Start mit einem falschen Datenbankserver. Verwenden Sie eine Version, die das Profil unterstützt.
@@ -20,6 +21,7 @@
 - The CLI and dashboard distinguish exhausted Docker address pools and overlapping subnets from other startup failures. The full Docker log remains available and setup can be retried on the same project.
 - A network failure during a port retry preserves the original port settings. If a restart fails after a backup completes, Workbench reports both the backup location and the restart error.
 - Backups and restores retain the existing project Docker network. Restore starts only the database before importing data.
+- The dashboard reads the restart request before replying so Windows receives the response when a task is running.
 - “Open website” and “Open ACP” use the project's own local HTTPS address. If addresses disagree, sign-in stops before reading credentials.
 - Automatic installation supports both the Suite 6.3 package queue and the previous workflow.
 - WSC Lokal prevents startup with the wrong database engine when the database profile is unknown. Use a version that supports the profile.

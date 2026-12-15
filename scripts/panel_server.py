@@ -553,6 +553,15 @@ class Handler(BaseHTTPRequestHandler):
             self._json(409, {"version_mismatch": True, "version": PANEL_VERSION, "error": "Die Dashboard-Oberfläche ist veraltet. Lade die Seite neu, bevor du weiterarbeitest. Dein Projekt wurde durch diesen Klick nicht verändert."})
             return
         if route == "/api/server/restart":
+            # Consume the dashboard POST before replying, including the busy case.
+            # Closing a socket with unread data can reset the response on Windows.
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if not 0 <= length <= 4096 or (length and json.loads(self.rfile.read(length)) != {}):
+                    raise ValueError
+            except ValueError:
+                self._json(400, {"error": "Ungültige Serveranfrage."})
+                return
             with JOBS_LOCK:
                 busy = UPDATING or STOPPING or updater.state(ROOT).get("phase") in {"checking", "installing", "installed", "restarting", "restoring"} or ACTIVE_COMMANDS or any(job.get("state") == "running" for job in JOBS.values())
             if busy:
