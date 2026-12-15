@@ -1,9 +1,13 @@
 # Änderungen / Changelog
 
-## Unveröffentlicht / Unreleased
+## 1.3.0 – 2026-12-15
 
 ### Deutsch
 
+- Lokale Projekte können getrennte Loopback-Adressen für HTTPS auf Port 443 verwenden. Für die inoffizielle Suite 6.3 stehen PHP 8.6 und MySQL 8.4 zur Auswahl. Bestehende Projekte behalten ihr Datenbankprofil.
+- Beim optionalen verifizierten Core-Import prüft die Workbench die angegebene SHA-256-Prüfsumme und speichert die Quellenangabe. Der Apache-Start berücksichtigt numerische Benutzerkennungen.
+- Lokale Snapshots verwenden unter Linux nach Möglichkeit Copy-on-Write und sonst eine normale Kopie. Neue Snapshots speichern das Datenbankprofil. Eine abweichende Suite-Version oder Datenbank verhindert das Einspielen. Bei teilweise gestarteten Projekten oder laufendem Mail-Testdienst bricht die Sicherung vor Änderungen ab.
+- Die Oberfläche zeigt unbekannte Datenbankprofile ausdrücklich an. Die Browserprüfungen verwenden Playwright 1.65.2.
 - Die Shell-Hilfen lesen lange Prozesslisten vollständig und erkennen Fehler der aufrufenden Programme. Der ZIP-Import kopiert Verzeichnisse mit der portablen Option `cp -R`.
 - CLI und Dashboard unterscheiden ausgeschöpfte Docker-Adresspools und überschneidende Subnetze von anderen Startfehlern. Das vollständige Docker-Protokoll bleibt verfügbar und die Einrichtung lässt sich mit demselben Projekt erneut starten.
 - Meldet Docker beim Wiederholen eines Portstarts einen Netzwerkfehler, bleiben die ursprünglichen Porteinstellungen erhalten. Nach einer fertigen Sicherung werden ihr Speicherort und ein fehlgeschlagener Wiederanlauf gemeinsam angezeigt.
@@ -17,6 +21,10 @@
 
 ### English
 
+- Local projects can use separate loopback addresses for HTTPS on port 443. PHP 8.6 and MySQL 8.4 are available for the unofficial Suite 6.3 build. Existing projects keep their database profile.
+- The optional verified Core import checks the supplied SHA-256 checksum and records the source reference. Apache startup handles numeric user IDs.
+- On Linux, local snapshots use copy-on-write where supported and fall back to regular copies. New snapshots include the database profile. Restore rejects a declared Suite version or database profile mismatch. Backup requires a fully started or stopped project with the mail test service stopped.
+- The dashboard identifies unknown database profiles explicitly. Browser tests use Playwright 1.65.2.
 - Shell helpers now consume long listings in full and preserve command failures. The ZIP installer uses portable `cp -R` for directories.
 - The CLI and dashboard distinguish exhausted Docker address pools and overlapping subnets from other startup failures. The full Docker log remains available and setup can be retried on the same project.
 - A network failure during a port retry preserves the original port settings. If a restart fails after a backup completes, Workbench reports both the backup location and the restart error.
