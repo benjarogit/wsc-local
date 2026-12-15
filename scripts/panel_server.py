@@ -21,7 +21,7 @@ from panel_version import panel_version
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "workbench"))
-from cli import PROJECTS as WORKBENCH_PROJECTS, PROFILES, project_names, project_status, read_project, parse_env, save_setup_credentials, installed_content  # noqa: E402
+from cli import PROJECTS as WORKBENCH_PROJECTS, DATABASE_PROFILES, PROFILES, project_names, project_status, read_project, parse_env, save_setup_credentials, installed_content  # noqa: E402
 from host_system import system_report
 from acp_login import prepare as prepare_acp_login
 from host_install import installation_plan, launch_installation
@@ -684,7 +684,9 @@ class Handler(BaseHTTPRequestHandler):
                     database = body.get("database", "mariadb")
                     php = body.get("php", "")
                     choices = next((profile["php_choices"] for profile in PROFILES if profile["suite"] == suite), ())
-                    if database not in {"mariadb", "mysql8"} or (php and php not in choices):
+                    if (database not in DATABASE_PROFILES
+                            or (suite == "6.3" and database == "mysql8")
+                            or (php and php not in choices)):
                         self._json(400, {"error": "PHP- oder Datenbankauswahl passt nicht zum WoltLab-Profil."})
                         return
                     if not isinstance(project, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,39}", project):
