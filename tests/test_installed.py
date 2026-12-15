@@ -41,6 +41,35 @@ XML = """<?xml version="1.0"?>
 
 
 class InstalledListTests(unittest.TestCase):
+    def test_dashboard_status_preserves_existing_database_stack(self):
+        for profile, image in (("mysql84", "mysql:8.4"), ("mysql8", "mysql:8.0")):
+            with self.subTest(profile=profile), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                project = root / "demo"
+                project.mkdir()
+                (root / "demo.env").touch()
+                config = {
+                    "project": "wsc-demo", "database": profile, "suite_version": "6.3" if profile == "mysql84" else "6.2",
+                    "php_version": "8.4", "profile_status": "development", "url": "https://127.0.0.1",
+                    "http_port": 8081, "https_port": 443, "mail_port": 8025,
+                }
+                (project / "wsc-local.json").write_text(json.dumps(config), encoding="utf-8")
+                stack = project / "compose.yaml"
+                original = f"services:\n  database:\n    image: {image}\n".encode()
+                stack.write_bytes(original)
+                response = subprocess.CompletedProcess([], 0, '[]', '')
+                with patch.object(cli, "PROJECTS", root), patch.object(cli, "SECRETS", root), \
+                     patch.object(cli.code_repo, "code_status", return_value={}), \
+                     patch.object(cli.subprocess, "run", return_value=response) as docker:
+                    item, = panel.workbench_instances()
+
+                self.assertEqual(original, stack.read_bytes())
+                self.assertEqual(profile, item["database"])
+                self.assertEqual("", item["status_error"])
+                self.assertFalse(item["running"])
+                docker.assert_called_once()
+                self.assertEqual(["ps", "--format", "json"], docker.call_args.args[0][-3:])
+
     def test_rows_keep_application_and_style_state(self):
         rows = cli.parse_installed_rows(XML)
         self.assertEqual(rows["packages"][0]["name"], "WoltLab Suite Core")

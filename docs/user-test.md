@@ -203,3 +203,9 @@ Native macOS-/Windows-Paketinstallationen und vollständige WSL2-/Docker-Desktop
 - GitHub: `workbench.yml` prüft Repository-Sauberkeit und Release-Metadaten, lintet Python mit ruff und Bash mit shellcheck und behält die sechs Plattformkombinationen sowie Chromium. `codeql.yml` analysiert Python und JavaScript auf `main` und wöchentlich. Dependabot aktualisiert GitHub Actions und npm wöchentlich. `release.yml` verlangt, dass der Tag auf `main` liegt.
 - Drei Shellcheck-Befunde behoben: maskierter Rückgabewert beim PATH-Export in `scripts/install-host.sh`, ungenutzte Variable in `scripts/setup-pwa.sh`, abgesicherter `rm`-Pfad in `tools.sh`.
 - Stand: 72 Python-Tests und 22 Chromium-Tests erfolgreich, dazu ruff, shellcheck, JavaScript-Syntax, Bash-Syntax und Whitespace.
+
+## Status gestoppter Projekte prüfen (15.12.2026)
+
+Die Projektübersicht muss das gespeicherte Datenbankprofil anzeigen und eine vorhandene `compose.yaml` beim Lesen unverändert lassen. Der Test `test_dashboard_status_preserves_existing_database_stack` ruft die Datenquelle der Übersicht mit zwei temporären Projekten für MySQL 8.0 und 8.4 auf. Er simuliert die Docker-Antwort für einen gestoppten Stack. Erwartet werden genau ein Statusaufruf je Projekt, kein Statusfehler und ein bytegleicher Dateistand.
+
+The dashboard regression uses the project list with a simulated Docker response. It checks that reading a stopped project's status preserves its database profile and Compose file. This check covers status retrieval only. Starting a database requires separate runtime verification.
