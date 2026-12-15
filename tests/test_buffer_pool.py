@@ -22,15 +22,18 @@ class BufferPoolTests(unittest.TestCase):
         )
 
     def test_unknown_database_never_replaces_existing_stack(self):
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            stack = root / "compose.yaml"
-            stack.write_text("original")
-            secret = root / "secret"
-            secret.touch()
-            for profile in ("mysql84", "future", None, "", []):
+        unsupported = ["future", None, "", []]
+        if "mysql84" not in cli.DATABASE_PROFILES:
+            unsupported.append("mysql84")
+        for profile in unsupported:
+            with self.subTest(profile=profile), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                stack = root / "compose.yaml"
+                stack.write_text("original")
+                secret = root / "secret"
+                secret.touch()
                 cfg = {"database": profile, "project": "pool"}
-                with self.subTest(profile=profile), patch.object(cli, "read_project", return_value=(cfg, root, secret)), patch.object(cli.subprocess, "run") as run:
+                with patch.object(cli, "read_project", return_value=(cfg, root, secret)), patch.object(cli.subprocess, "run") as run:
                     with self.assertRaisesRegex(ValueError, "Datenbankprofil"):
                         cli._project_action("pool", "start", "up", "-d")
                     with self.assertRaisesRegex(ValueError, "Datenbankprofil"):
@@ -44,9 +47,28 @@ class BufferPoolTests(unittest.TestCase):
                     self.assertEqual(2, run.call_count)
                     self.assertEqual("original", stack.read_text())
 
+    def test_existing_database_engine_survives_stack_regeneration(self):
+        images = {"mariadb": "mariadb:10.11", "mysql8": "mysql:8.0", "mysql84": "mysql:8.4"}
+        with tempfile.TemporaryDirectory() as temp:
+            projects, secrets, data, ports = self._isolated(temp)
+            with projects, secrets, data, ports:
+                cli.create_project(cli.parser().parse_args(["create", "pool"]))
+                cfg, root, _ = cli.read_project("pool")
+                for profile in cli.DATABASE_PROFILES:
+                    with self.subTest(profile=profile):
+                        existing = dict(cfg, database=profile, buffer_pool_mib=256)
+                        if profile == "mysql84":
+                            existing.update(suite_version="6.3", php_version="8.6")
+                        rendered = cli.compose_text(root, existing)
+                        if profile == "mysql84":
+                            self.assertIn("PHP_VERSION: 8.6", rendered)
+                        self.assertIn("image: " + images[profile] + "\n", rendered)
+                        self.assertEqual(profile != "mariadb", "mysqladmin ping" in rendered)
+                        self.assertIn("--innodb-buffer-pool-size=256M", rendered)
+
     def test_database_default_only_for_absent_key(self):
         self.assertEqual("mariadb", cli.checked_database_profile({}))
-        for profile in ("mariadb", "mysql8"):
+        for profile in cli.DATABASE_PROFILES:
             self.assertEqual(profile, cli.checked_database_profile({"database": profile}))
 
     def test_default_compose_keeps_the_image_default(self):
