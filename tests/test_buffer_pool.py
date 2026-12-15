@@ -21,6 +21,34 @@ class BufferPoolTests(unittest.TestCase):
             patch.object(cli, "port_taken", return_value=False),
         )
 
+    def test_unknown_database_never_replaces_existing_stack(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            stack = root / "compose.yaml"
+            stack.write_text("original")
+            secret = root / "secret"
+            secret.touch()
+            for profile in ("mysql84", "future", None, "", []):
+                cfg = {"database": profile, "project": "pool"}
+                with self.subTest(profile=profile), patch.object(cli, "read_project", return_value=(cfg, root, secret)), patch.object(cli.subprocess, "run") as run:
+                    with self.assertRaisesRegex(ValueError, "Datenbankprofil"):
+                        cli._project_action("pool", "start", "up", "-d")
+                    with self.assertRaisesRegex(ValueError, "Datenbankprofil"):
+                        cli.compose("pool", "up", "-d", "database")
+                    with self.assertRaisesRegex(ValueError, "Datenbankprofil"):
+                        cli.set_buffer_pool("pool", 256)
+                    run.assert_not_called()
+                    self.assertFalse((root / "wsc-local.json").exists())
+                    for action in ("ps", "stop"):
+                        cli.compose("pool", action)
+                    self.assertEqual(2, run.call_count)
+                    self.assertEqual("original", stack.read_text())
+
+    def test_database_default_only_for_absent_key(self):
+        self.assertEqual("mariadb", cli.checked_database_profile({}))
+        for profile in ("mariadb", "mysql8"):
+            self.assertEqual(profile, cli.checked_database_profile({"database": profile}))
+
     def test_default_compose_keeps_the_image_default(self):
         with tempfile.TemporaryDirectory() as temp:
             with self._isolated(temp)[0], self._isolated(temp)[1], self._isolated(temp)[2], self._isolated(temp)[3]:
