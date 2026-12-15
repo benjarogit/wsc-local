@@ -77,18 +77,18 @@ cname() {
 port_in_use() {
     local port="$1"
     if command -v ss >/dev/null 2>&1; then
-        ss -ltn "sport = :$port" 2>/dev/null | grep -q ":$port"
+        ss -ltn "sport = :$port" 2>/dev/null | grep ":$port" >/dev/null
     else
-        netstat -ltn 2>/dev/null | grep -q ":$port "
+        netstat -ltn 2>/dev/null | grep ":$port " >/dev/null
     fi
 }
 
 container_exists() {
-    docker ps -a --format '{{.Names}}' 2>/dev/null | grep -qx "$1"
+    docker ps -a --format '{{.Names}}' 2>/dev/null | grep -x "$1" >/dev/null
 }
 
 container_running() {
-    docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "$1"
+    docker ps --format '{{.Names}}' 2>/dev/null | grep -x "$1" >/dev/null
 }
 
 require_docker() {

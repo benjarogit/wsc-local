@@ -39,7 +39,7 @@ docker_bridge_up() {
     [ -n "$net_name" ] || return 1
     net_id=$(docker network inspect "$net_name" --format '{{.Id}}' 2>/dev/null) || return 1
     br="br-${net_id:0:12}"
-    ip link show "$br" 2>/dev/null | grep -q 'state UP'
+    ip link show "$br" 2>/dev/null | grep 'state UP' >/dev/null
 }
 
 woltlab_reachable() {
@@ -271,7 +271,7 @@ doctor() {
     ui_step 4 6 "PHP-Extensions"
     if container_running "$(cname web)"; then
         for ext in ctype dom exif fileinfo gmp intl mbstring openssl pdo pdo_mysql zlib gd imagick; do
-            if docker exec "$(cname web)" php -m 2>/dev/null | grep -qi "^${ext}$"; then
+            if docker exec "$(cname web)" php -m 2>/dev/null | grep -i "^${ext}$" >/dev/null; then
                 ui_ok "php-${ext}"
             else
                 ui_fail "fehlt: ${ext}"; issues=$((issues+1))

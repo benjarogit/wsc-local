@@ -4,6 +4,7 @@
 
 ### Deutsch
 
+- Die Shell-Hilfen lesen lange Prozesslisten vollständig und erkennen Fehler der aufrufenden Programme. Der ZIP-Import kopiert Verzeichnisse mit der portablen Option `cp -R`.
 - CLI und Dashboard unterscheiden ausgeschöpfte Docker-Adresspools und überschneidende Subnetze von anderen Startfehlern. Das vollständige Docker-Protokoll bleibt verfügbar und die Einrichtung lässt sich mit demselben Projekt erneut starten.
 - Meldet Docker beim Wiederholen eines Portstarts einen Netzwerkfehler, bleiben die ursprünglichen Porteinstellungen erhalten. Nach einer fertigen Sicherung werden ihr Speicherort und ein fehlgeschlagener Wiederanlauf gemeinsam angezeigt.
 - Sicherung und Wiederherstellung behalten das vorhandene Docker-Netz des Projekts. Beim Einspielen startet zunächst nur die Datenbank.
@@ -15,6 +16,7 @@
 
 ### English
 
+- Shell helpers now consume long listings in full and preserve command failures. The ZIP installer uses portable `cp -R` for directories.
 - The CLI and dashboard distinguish exhausted Docker address pools and overlapping subnets from other startup failures. The full Docker log remains available and setup can be retried on the same project.
 - A network failure during a port retry preserves the original port settings. If a restart fails after a backup completes, Workbench reports both the backup location and the restart error.
 - Backups and restores retain the existing project Docker network. Restore starts only the database before importing data.

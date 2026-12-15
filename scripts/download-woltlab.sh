@@ -56,14 +56,14 @@ mkdir -p "$TMP_DIR"
 unzip -q "$TMP_ZIP" -d "$TMP_DIR"
 
 if [[ -d "$TMP_DIR/upload" ]]; then
-    cp -r "$TMP_DIR/upload/." "$ROOT/woltlab/"
+    cp -R "$TMP_DIR/upload/." "$ROOT/woltlab/"
 elif [[ -f "$TMP_DIR/install.php" ]]; then
-    cp -r "$TMP_DIR/." "$ROOT/woltlab/"
+    cp -R "$TMP_DIR/." "$ROOT/woltlab/"
 else
     # ein Unterordner?
     sub=$(find "$TMP_DIR" -mindepth 1 -maxdepth 1 -type d | head -n1)
     if [[ -n "$sub" && -f "$sub/install.php" ]]; then
-        cp -r "$sub/." "$ROOT/woltlab/"
+        cp -R "$sub/." "$ROOT/woltlab/"
     else
         rm -rf "$TMP_DIR"
         die "Unerwartete ZIP-Struktur (kein install.php)."

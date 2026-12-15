@@ -74,7 +74,7 @@ elif [[ "$wsc_os" == Linux ]]; then
     fi
     if [[ "$wsc_wsl" == 0 ]] && command -v systemctl >/dev/null && systemctl cat docker.service >/dev/null 2>&1; then
         "${wsc_sudo[@]}" systemctl start docker
-        if [[ "$EUID" != 0 ]] && ! docker info >/dev/null 2>&1 && ! id -nG | tr ' ' '\n' | grep -qx docker; then
+        if [[ "$EUID" != 0 ]] && ! docker info >/dev/null 2>&1 && ! id -nG | tr ' ' '\n' | grep -x docker >/dev/null; then
             "${wsc_sudo[@]}" usermod -aG docker "$(id -un)"
             echo 'Docker-Gruppe eingerichtet: abmelden und neu anmelden. Diese Gruppe entspricht administrativen Rechten.'
         fi
