@@ -232,6 +232,13 @@ class BackgroundJobTests(unittest.TestCase):
         self.request('/api/workbench',{'action':'snapshot','name':'project'})
         self.assertEqual(self.request('/api/updates/apply',{'version':'1.2.1','confirm':True})[0],409)
 
+    def test_restart_rejects_unexpected_payload_before_launch(self):
+        with patch.object(panel.subprocess, 'Popen') as popen:
+            for body in ([], {'unexpected': True}):
+                with self.subTest(body=body):
+                    self.assertEqual(self.request('/api/server/restart', body)[0], 400)
+        popen.assert_not_called()
+
     def test_dashboard_restart_starts_the_launcher_and_waits_for_work(self):
         with patch.object(panel.subprocess, 'Popen') as popen:
             code, data = self.request('/api/server/restart', {})

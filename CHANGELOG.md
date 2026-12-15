@@ -4,6 +4,7 @@
 
 ### Deutsch
 
+- Beim Dashboard-Neustart liest der Server die Anfrage vor der Antwort vollständig, damit Windows bei laufenden Aufgaben die Rückmeldung erhält.
 - „Website öffnen“ und „ACP öffnen“ verwenden die eigene lokale HTTPS-Adresse des Projekts. Bei widersprüchlichen Adressen stoppt die Anmeldung vor dem Lesen der Zugangsdaten.
 - Die automatische Installation unterstützt die Paketwarteschlange der Suite 6.3 und den bisherigen Ablauf.
 - Bei unbekanntem Datenbankprofil verhindert WSC Lokal den Start mit einem falschen Datenbankserver. Verwenden Sie eine Version, die das Profil unterstützt.
@@ -12,6 +13,7 @@
 
 ### English
 
+- The dashboard reads the restart request before replying so Windows receives the response when a task is running.
 - “Open website” and “Open ACP” use the project's own local HTTPS address. If addresses disagree, sign-in stops before reading credentials.
 - Automatic installation supports both the Suite 6.3 package queue and the previous workflow.
 - WSC Lokal prevents startup with the wrong database engine when the database profile is unknown. Use a version that supports the profile.

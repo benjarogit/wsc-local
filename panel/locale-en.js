@@ -457,6 +457,7 @@ window.WorkbenchEnglish = {
   "Administrator anlegen": "Create administrator account",
   "Installationsverzeichnis": "Installation directory",
   "ACP öffnen": "Open ACP",
+  "Ungültige Serveranfrage.": "Invalid server request.",
   "ACP-Anmeldung": "ACP login",
   "ACP-Anmeldung wird vorbereitet …": "Preparing ACP login …",
   "Anmelden …": "Signing in …",
